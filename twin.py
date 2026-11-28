@@ -90,7 +90,13 @@ def _bin(env: Path, name: str) -> Path:
 
 
 def _env_python_of(env: Path) -> Path:
-    return env / "python.exe" if system.IS_WINDOWS else env / "bin" / "python"
+    if not system.IS_WINDOWS:
+        return env / "bin" / "python"
+    # conda envs keep python.exe at the root; venv/uv venvs keep it in Scripts\
+    for cand in (env / "Scripts" / "python.exe", env / "python.exe"):
+        if cand.exists():
+            return cand
+    return env / "Scripts" / "python.exe"
 
 
 def find_conda() -> str | None:
@@ -448,7 +454,7 @@ def cmd_ui(rest: list[str]) -> None:
         import webbrowser
         webbrowser.open(url)
         return
-    webui.serve(Path(__file__).resolve(), cached_env_python(), port=8765 if a.port is None else a.port,
+    webui.serve(Path(__file__).resolve(), cached_env_python(), port=8799 if a.port is None else a.port,
                 open_browser=not a.no_browser)
 
 

@@ -692,6 +692,25 @@
       .readiness strong[data-tone="warn"] {color:#815313}
       .readiness strong[data-tone="bad"] {color:#a83d36}
       .readiness section>a {float:right;font-size:13px;padding:4px 7px}
+      .readiness section>button {float:right;font-size:13px;padding:4px 7px}
+      /* the ArUco marker on the robot base */
+      .base-marker > summary {cursor:pointer}
+      .base-marker > summary h2 {display:inline;margin:0 8px 0 0}
+      .base-marker form {display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px 14px;margin:2px 0 12px;padding:0 16px}
+      .base-marker label {display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+      .base-marker input {width:7.5em}
+      .base-marker .note {color:var(--muted);font-size:13px;line-height:1.55;margin:0;padding:0 16px}
+      .base-marker .note b {color:var(--ink);font-weight:550}
+      #baseMarkerMessage {font-size:13px;margin:8px 16px 14px;min-height:1em;color:var(--muted)}
+      #baseMarkerMessage[data-tone="bad"] {color:#a83d36}
+      #baseMarkerMessage[data-tone="ok"] {color:#188e77}
+      .base-marker .bm-screen {display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:0 16px 12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
+      .base-marker .bm-screen[hidden] {display:none}
+      .base-marker .bm-screen img {flex:none;background:#fff;border-radius:4px}  /* natural size: whole pixels per module */
+      .base-marker .bm-screen p {margin:0 0 6px;font-size:13px;line-height:1.5;color:var(--muted)}
+      .base-marker .bm-screen b {color:var(--ink);font-weight:550}
+      .base-marker .bm-screen output {display:block;font-size:13px;user-select:all;word-break:break-all}
+      #baseMarkerMessage:empty {display:none}
       .stream-legend {display:flex;gap:15px;font-size:12px;color:#52635d;align-items:center;flex-wrap:wrap}
       .stream-legend span::before {content:"";display:inline-block;width:9px;height:9px;border-radius:2px;border:2px solid;margin-right:5px;vertical-align:-1px}
       .stream-legend .estimated::before {border-color:#ac509e}.stream-legend .candidate::before {border-color:#ba870e}.stream-legend .observed::before {border-color:#238066}
@@ -766,7 +785,7 @@
       <div class="readiness" aria-label="工位状态">
         <section><h2>视频输入</h2><strong id="linkState">读取中</strong><small id="linkDetail">等待工作台</small></section>
         <section><a class="button" id="board" href="/board">棋盘标定 ↗</a><h2>相机内参</h2><strong id="calState">读取中</strong><small id="calDetail"></small></section>
-        <section><h2>定位坐标系</h2><strong id="coordState">读取中</strong><small id="baseState"></small></section>
+        <section><button type="button" class="button" id="useMarker" hidden title="把坐标系切到“底座码 · 机械臂基座”">启用底座码 ↗</button><h2>定位坐标系</h2><strong id="coordState">读取中</strong><small id="baseState"></small></section>
       </div>
       <dl class="metrics">
         <div class="metric">
@@ -794,6 +813,7 @@
               <select class="view-control" id="coordMode" aria-label="选择定位坐标系">
                 <option value="fast">手持 · 实时定位</option>
                 <option value="camera">手持 · 精测</option>
+                <option value="base">底座码 · 机械臂基座</option>
                 <option value="workcell">工位 · 固定参考块</option>
               </select>
             </div>
@@ -846,6 +866,38 @@
         </figure>
       </section>
       <p class="feed-meta" id="pipeline"></p>
+
+      <details class="panel base-marker" id="baseMarker">
+        <summary class="box-head"><h2>底座码 · ArUco</h2><small id="baseMarkerSummary">读取中</small></summary>
+        <form id="baseMarkerForm" autocomplete="off" novalidate>
+          <label>码的种类
+            <select id="bmDictionary">
+              <option value="5X5_50">5×5 · 50 个</option>
+              <option value="4X4_50">4×4 · 50 个</option>
+              <option value="6X6_250">6×6 · 250 个</option>
+              <option value="36h11">AprilTag 36h11</option>
+            </select>
+          </label>
+          <label>ID<input id="bmId" type="number" min="0" max="586" step="1" required /></label>
+          <label>边长（mm）<input id="bmSide" type="number" min="15" max="300" step="1" required /></label>
+          <label>码中心 X（mm）<input id="bmX" type="number" step="any" required /></label>
+          <label>Y（mm）<input id="bmY" type="number" step="any" required /></label>
+          <label>Z（mm）<input id="bmZ" type="number" step="any" required /></label>
+          <label>图案上方朝向（°）<input id="bmHeading" type="number" step="any" required /></label>
+          <button class="mini primary" type="submit">保存</button>
+          <a class="button mini" id="bmSheet" href="/base-marker.png" target="_blank" rel="noopener">查看 / 打印码图 ↗</a>
+          <a class="button mini" id="bmScreen" href="/marker" target="_blank" rel="noopener" title="在这台电脑的屏幕上把码显示给相机看。用平板显示的话，扫下面的二维码">用屏幕显示码 ↗</a>
+        </form>
+        <div class="bm-screen" id="bmScreenBox" hidden>
+          <img id="bmQr" alt="底座码显示页的二维码" style="image-rendering: pixelated" />
+          <div>
+            <p><b>没有打印机</b>：用平板扫左边的二维码，平板上会全屏显示底座码。也可以在平板的浏览器里打开下面的地址。</p>
+            <output id="bmAddress" class="mono"></output>
+          </div>
+        </div>
+        <p class="note">把码平贴在机械臂底座上，或贴在与底座固定在同一块板的位置，图案朝上。<b>最省事的贴法</b>：贴在底板正后方的桌面上，图案上方朝手臂，码的前边离底板后边缘约 30 mm，这样默认数字基本就是对的。位置数字描述码中心在<b>底座坐标系</b>里：原点在底板下表面，离后边缘约 22 mm、左右居中；+X 是手臂正前方，+Y 是面向前方时的左手边，+Z 向上。“朝向”是图案上边指的方向，相对 +X 逆时针为正。保存后看相机画面：白色底板轮廓和红（+X）绿（+Y）蓝（+Z）坐标轴应与实物底座重合，不重合就微调这几个数字。建议边长 50–80 mm；码越大、离相机越近，定位越准。<b>码必须和底座固定在一起</b>（贴在底座上，或固定在不会相对底座移动的位置），位置数字才有意义。没有打印机时，用平板扫下面的二维码（点「用屏幕显示码」是用这台电脑的屏幕显示），平板<b>平放、屏幕朝上</b>，不要斜靠在支架上；亮度调到最高，量出屏幕上码黑色边框的边长填到“边长”，平板的厚度填到 Z。在左上角选“底座码 · 机械臂基座”就会用这里的数字进入，位置先按估计值，再对照相机画面微调。</p>
+        <p id="baseMarkerMessage" role="status"></p>
+      </details>
 
       <section class="split">
         <article class="panel">
@@ -1038,6 +1090,12 @@
           ['registration', '/registration'],
         ])
           { el(id).href = workcellOrigin + path + '#' + encodeURIComponent(token); if (unified) { el(id).target = '_blank'; el(id).rel = 'noopener'; } }
+        // The sheet to print is public: its address carries no pairing code.
+        el('bmSheet').href = workcellOrigin + '/base-marker.png';
+        if (unified) { el('bmSheet').target = '_blank'; el('bmSheet').rel = 'noopener'; }
+        // And so is the page that shows the marker on a screen. On this computer first; the station's own
+        // LAN address for it takes over as soon as it is known, so that a tablet or phone can open it.
+        el('bmScreen').href = workcellOrigin + '/marker';
       }
       saveToken(token);
       if (!unified) history.replaceState(null, '', location.pathname);
@@ -1066,19 +1124,51 @@
         v.every((row) => Array.isArray(row) && row.length === 4 && row.every(finite));
       const colorOf = (row) => COLORS[row.color] || ['方块', '#61756f'];
       let savingMode = false;
-      el('coordMode').onchange = async () => {
-        const selected=el('coordMode').value;
+      // From every state, frames or not (``snapshot`` only exists while frames arrive).
+      let stationFrame = null, markerDescribed = false;
+      async function selectMode(selected, justSaved = false) {
+        // Switch the station to the frame chosen in the select, or asked for elsewhere (the "启用底座码" button, a
+        // save in the code's panel). Resolves to whether it went through; a refusal is shown where it can be fixed.
         const mode = selected==='fast' ? 'camera' : selected;
+        const pipeline = selected==='fast' || selected==='base' ? 'fast' : 'precision';
         savingMode = true;
         el('coordMode').disabled = true;
+        el('useMarker').hidden = true;
+        if (selected !== el('coordMode').value) el('coordMode').value = selected;
         try {
+          const described = justSaved || markerDescribed;
+          if (mode === 'base' && !described) {
+            // Picking this frame is the natural first move, so it is not refused for a missing description:
+            // the numbers in the form are adopted (its defaults to begin with) and trimmed on the picture.
+            if (!bmFilled) bmFill(null);
+            await saveMarker(bmRead());
+            el('baseMarker').open = true;
+            el('baseMarker').scrollIntoView({block: 'nearest'});
+            el('baseMarkerMessage').textContent = '已进入底座码模式，码的位置先按估计值。对照相机画面微调下面的数字，每改一次点“保存”。';
+            el('baseMarkerMessage').dataset.tone = 'ok';
+          }
           const reply = await request('/frame-mode', {method:'POST', headers:{'Content-Type':'application/json','X-Pair':token},
-            body:JSON.stringify({mode,pipeline:selected==='fast'?'fast':'precision'}), signal:AbortSignal.timeout(3500)});
-          if (!reply.ok) throw Error('切换坐标系失败，请重新连接工作台。');
-          requestEpoch++; after=''; snapshot=null; lose('坐标系已切换，等待新帧', '');
-        } catch(e) { record(e.message); }
+            body:JSON.stringify({mode,pipeline}), signal:AbortSignal.timeout(3500)});
+          if (!reply.ok) {
+            let reason = '';
+            try { reason = (await reply.json()).error || ''; } catch (_) {}
+            throw Error(reason || '切换坐标系失败，请重新连接工作台。');
+          }
+          requestEpoch++; after=''; snapshot=null; stationFrame = mode; lose('坐标系已切换，等待新帧', '');
+          return true;
+        } catch(e) {
+          record(e.message);
+          if (mode === 'base') {  // say what is wrong where it can be fixed
+            el('baseMarker').open = true;
+            el('baseMarkerMessage').textContent = e.message || String(e);
+            el('baseMarkerMessage').dataset.tone = 'bad';
+          }
+          return false;
+        }
         finally {savingMode=false;}
-      };
+      }
+      el('coordMode').onchange = () => selectMode(el('coordMode').value);
+      el('useMarker').onclick = () => selectMode('base');
       const viewNames = { overview: '全景', detail: '方块近景', side: '侧面验高', top: '俯视' };
       let requestedView = null,
         renderedView = null,
@@ -1310,6 +1400,83 @@
         el(empty).hidden = !img.hidden;
         if (!visible) img.removeAttribute('src');
       }
+      // ---- the ArUco marker fixed to the robot base ----
+      const BM_DEFAULTS = {dictionary:'5X5_50', id:0, side_mm:50, center_mm:[-80, 0, 0], heading_deg:0};
+      let bmFilled = '';  // the description the form was filled from, to tell the operator's edits from updates
+      function bmRead() {
+        return {dictionary:el('bmDictionary').value, id:+el('bmId').value, side_mm:+el('bmSide').value,
+          center_mm:[+el('bmX').value, +el('bmY').value, +el('bmZ').value], heading_deg:+el('bmHeading').value};
+      }
+      function bmFill(params) {
+        const p = params || BM_DEFAULTS, c = (params && params.center_mm) || BM_DEFAULTS.center_mm;
+        el('bmDictionary').value = p.dictionary;
+        el('bmId').value = p.id;
+        el('bmSide').value = p.side_mm;
+        el('bmX').value = c[0];
+        el('bmY').value = c[1];
+        el('bmZ').value = c[2];
+        el('bmHeading').value = p.heading_deg;
+        bmFilled = JSON.stringify(bmRead());
+      }
+      function baseMarkerState(s) {
+        const m = s.base_marker || {};
+        if (!m.configured) return '尚未填写底座码的边长、位置和朝向';
+        if (s.fresh === false) return '底座码参数已保存';
+        if (m.seen) return '底座码已定位 · 重投影误差 ' + Number(m.error_px).toFixed(2) + ' px';
+        return m.held ? '底座码被遮挡，沿用上次位置'
+          : '等待看到底座上的码 · 确认码在画面里、平放朝上，种类、ID、边长与实物一致';
+      }
+      function armReference(s) {
+        const arm = s.arm || {};
+        if (arm.mode === 'live')
+          return '机械臂基座坐标 · 模型跟随真机关节' + (arm.source ? '（' + arm.source + '）' : '');
+        if (arm.mode === 'unavailable')
+          return '机械臂基座坐标 · 静态模型（收不到真机关节：' + (arm.note || '原因未知') + '）';
+        return '机械臂基座坐标 · 静态机械臂模型。开一班“真机遥操作”，模型就会跟着真机动。';
+      }
+      function showBaseMarker(s) {
+        const info = s.base_marker, params = info && info.params, current = JSON.stringify(bmRead());
+        // Take the station's description unless the operator has unsaved edits in the form.
+        if (params ? current !== JSON.stringify(params) && (current === bmFilled || !bmFilled) : !bmFilled) bmFill(params);
+        el('baseMarkerSummary').textContent = info && info.configured ?
+          '已配置 · ' + info.params.side_mm + ' mm · ID ' + info.params.id : '尚未配置';
+      }
+      // A stale "saved" next to a form that has since been edited would be misleading.
+      el('baseMarkerForm').addEventListener('input', () => { el('baseMarkerMessage').textContent = ''; });
+      async function saveMarker(params) {
+        const reply = await request('/base-marker', {method:'POST', headers:{'Content-Type':'application/json','X-Pair':token},
+          body:JSON.stringify(params), signal:AbortSignal.timeout(3500)});
+        const body = await reply.json().catch(() => ({}));
+        if (!reply.ok) throw Error(body.error || '保存底座码失败，请重新连接工作台。');
+        bmFill(body.params);
+        return body.params;
+      }
+      el('baseMarkerForm').onsubmit = async (event) => {
+        event.preventDefault();
+        const button = el('baseMarkerForm').querySelector('button'), message = el('baseMarkerMessage');
+        // No native validation pop-ups here: they do not show for a form inside a shadow root.
+        if (![...el('baseMarkerForm').querySelectorAll('input')].every((input) => input.value.trim() !== '')) {
+          message.textContent = '请把 ID、边长、码中心位置和朝向都填上。';
+          message.dataset.tone = 'bad';
+          return;
+        }
+        button.disabled = true;
+        try {
+          await saveMarker(bmRead());
+          // The code's numbers only mean something in the frame the code gives: saving them goes there, unless
+          // that is where the station already works.
+          const there = stationFrame === 'base';
+          message.textContent = (there ? '已保存。' : '已保存，并已切到“底座码 · 机械臂基座”。') +
+            '对照相机画面：白色底板轮廓和坐标轴与实物底座重合就对了。';
+          message.dataset.tone = 'ok';
+          if (!there) await selectMode('base', true);  // a refusal replaces the line above with its reason
+        } catch (e) {
+          message.textContent = e.message || String(e);
+          message.dataset.tone = 'bad';
+        } finally {
+          button.disabled = false;
+        }
+      };
       function formatPose(s) {
         const m = s.camera_pose;
         if (!Array.isArray(m) || m.length !== 4) return '相机与方块位姿随有效观测更新';
@@ -1539,9 +1706,10 @@
         const hasFrame = !!frameKey(s) && s.fresh !== false;
         const hasPose = hasFrame && cameraPose(s.camera_pose);
         const cameraMode = s.frame_mode === 'camera';
+        const baseMode = s.frame_mode === 'base';  // the robot base is located from the marker fixed to it
         el('warehouseBasis').textContent = !hasFrame ? '等待相机观测' : cameraMode ?
           '方块按相机相对位置预览 · 机械臂基座未配准' :
-          s.registered ? '实物方块已映射到机械臂基座' : '等待基座配准';
+          s.registered ? '实物方块已映射到机械臂基座' : baseMode ? '等待底座码定位机械臂基座' : '等待基座配准';
         const cal = s.calibration;
         const calLabels = {saved:'已标定 · 待接收画面',matched:'已标定 · 当前生效',lens_unverified:'已应用 · 镜头待核对',missing:'尚未标定',mismatch:'当前画面与标定不符'};
         el('calState').textContent = calLabels[cal?.state] || '等待工作台';
@@ -1558,12 +1726,30 @@
           el('linkDetail').textContent += ' · 收包 ' + rx.received + ' · 超时 ' + rx.expired
             + ' · 重复 ' + rx.duplicate + ' · 最后接收帧 ' + rx.last_accepted_seq;
         }
-        el('coordState').textContent=s.frame_mode?(cameraMode?'相机光心':s.registered?'机械臂基座':'参考块底面'):'等待工作台';
-        el('baseState').textContent=s.frame_mode?(s.registered?'基座方向已确认':s.base_configured?'已保存基座配准':'机械臂基座尚未配准'):'';
-        const fast = cameraMode && s.pipeline === 'fast';
-        el('plotTitle').textContent = cameraMode ? (fast ? '相机 XY · 模型估计轨迹' : '相机 XY · 实测轨迹') : '水平面轨迹';
+        el('coordState').textContent = !s.frame_mode ? '等待工作台' : cameraMode ? '相机光心' : s.registered ? '机械臂基座' : baseMode ? '等待底座码' : '参考块底面';
+        const markerSaved = !!(s.base_marker && s.base_marker.configured);
+        el('baseState').textContent = !s.frame_mode ? '' : baseMode ? baseMarkerState(s) :
+          (s.registered ? '基座方向已确认' : s.base_configured ? '已保存基座配准'
+            : markerSaved ? '底座码已填好，还没启用' : '机械臂基座尚未配准');
+        // The code is described but the station still works in another frame: one click, where the eye lands.
+        el('useMarker').hidden = !s.frame_mode || baseMode || !markerSaved || paused || savingMode;
+        showBaseMarker(s);
+        // The page that shows the marker on a screen, at the station's LAN address, for a tablet to scan or open.
+        const lan = s.connection && s.connection.setup_url;
+        el('bmScreenBox').hidden = !lan;
+        if (lan) {
+          const page = s.connection.marker_url || lan.replace(/\/+$/, '') + '/marker', qr = s.connection.marker_qr;
+          el('bmScreen').href = page;
+          if (typeof qr === 'string' && el('bmQr').getAttribute('src') !== qr) el('bmQr').src = qr;
+          el('bmQr').hidden = typeof qr !== 'string';
+          el('bmAddress').textContent = page;
+        }
+        // The three-point registration page belongs to the red reference cube; with the base marker it is moot.
+        el('registration').hidden = baseMode || el('board').hidden;
+        const fast = (cameraMode || baseMode) && s.pipeline === 'fast';
+        el('plotTitle').textContent = cameraMode ? (fast ? '相机 XY · 模型估计轨迹' : '相机 XY · 实测轨迹') : baseMode ? '机械臂基座 XY 轨迹' : '水平面轨迹';
         el('plotInfo').textContent = fast ? '轨迹连接同一目标的融合估计中心。缺少当前图像证据时断开。' : '实心点为当前融合中心，空心点为最后一次观测。遮挡期间轨迹断开。';
-        if (!savingMode && s.frame_mode) el('coordMode').value = s.pipeline==='fast' ? 'fast' : s.frame_mode;
+        if (!savingMode && s.frame_mode) el('coordMode').value = baseMode ? 'base' : s.pipeline==='fast' ? 'fast' : s.frame_mode;
         el('coordMode').disabled = paused || savingMode || !s.frame_mode;
         const rows = hasFrame && (hasPose || cameraMode)
           ? (s.rows || []).filter((r) => !r.predicted && r.measured !== false && vec(r.xyz))
@@ -1576,7 +1762,7 @@
         const rigid=hasFrame && Array.isArray(s.pose_tracks);
         const poseTracks=rigid?s.pose_tracks:[];
         el('candidateLegend').textContent=rigid?'橙线保深度 · 断线为预测或保持':'二维候选';
-        const hasSim=valid || ((rigid?poseTracks:completions).length>0 && (cameraMode||hasPose));
+        const hasSim=valid || ((rigid?poseTracks:completions).length>0 && (cameraMode||hasPose)) || (baseMode && hasPose); // base located: the scene shows the arm and the camera even without a cube
         const ul=el('completions');
         ul.replaceChildren();
         for (const c of fast ? [] : completions) {
@@ -1597,11 +1783,12 @@
           (!hasFrame && cal ? calLabels[cal.state] : s.calibration_note) || (calibrated ? '使用实测相机内参' : '使用估计内参 · 深度待验证');
         let reference = '参考块底面坐标 · 尚未与机械臂基座配准';
         if (cameraMode) reference = '相机光心坐标 · X 向右，Y 向下，Z 为镜头前方深度';
+        else if (baseMode) reference = s.registered ? armReference(s) : '等待底座码定位机械臂基座';
         else if (s.registered) reference = '机械臂基座坐标 · 静态机械臂模型';
         else if (s.base_configured) reference = '参考块底面坐标 · 已有基座配准，等待确认 +X 方向';
         el('frameName').textContent = typeof s.registered === 'boolean' ? reference : initialFrame;
         el('axisFrame').textContent = cameraMode ? '相机轴' : '工位轴';
-        const canOrient = !paused && hasPose && s.base_configured && !s.registered && s.axis_epoch;
+        const canOrient = !paused && hasPose && !baseMode && s.base_configured && !s.registered && s.axis_epoch;
         const epoch = canOrient ? s.axis_epoch : null;
         if (epoch !== orientationEpoch) {
           orientationEpoch = epoch;
@@ -1610,7 +1797,9 @@
         }
         el('orientation').hidden = !canOrient;
         el('orientSubmit').disabled = orienting || !canOrient || el('xEdge').value === '';
-        let guidance = cameraMode ? '将任一彩色方块放入画面，保持一面清晰可见。' : '让固定红色参考块的完整顶面进入画面。';
+        let guidance = cameraMode ? '将任一彩色方块放入画面，保持一面清晰可见。' : baseMode ?
+          (s.registered ? '机械臂模型、相机和方块同在机械臂基座坐标里。将彩色方块放入画面。' : '让相机看到贴在机械臂底座上的码。') :
+          '让固定红色参考块的完整顶面进入画面。';
         if (badConnection) {
           badge('服务未连接', 'bad');
         } else if (paused) {
@@ -1643,10 +1832,13 @@
         if (!el('simEmpty').hidden) {
           renderedView = null;
           el('simCurrentView').textContent = 'MuJoCo';
-          el('simHint').textContent = !hasFrame ? '等待相机画面' : valid ? '本帧暂无三维渲染' : cameraMode ? '等待可测量的方块面' : '等待参考块定位';
+          el('simHint').textContent = !hasFrame ? '等待相机画面' : valid ? '本帧暂无三维渲染' : cameraMode ? '等待可测量的方块面' :
+            baseMode ? (s.registered ? '等待彩色方块入镜' : '等待底座码定位') : '等待参考块定位';
           el('simHelp').textContent = !hasFrame ? '开始传输后，手机和方块会一起显示在三维场景中。' : valid
             ? '相机观测有效，可在坐标表中查看本帧方块中心。'
-            : cameraMode ? '黄色框为二维候选。露出更多角点后可计算深度。' : '在工位上固定一个 29 mm 红色方块，让相机看清它的整个顶面。';
+            : cameraMode ? '黄色框为二维候选。露出更多角点后可计算深度。'
+            : baseMode ? (s.registered ? '相机与机械臂模型已按实物位置摆好。' : '在底座上贴好 ArUco 码，并在下方“底座码”里填写它的边长、位置和朝向。')
+            : '在工位上固定一个 29 mm 红色方块，让相机看清它的整个顶面。';
         }
         if (s.verified_pose && hasFrame && !hasSim) {
           el('simHint').textContent = '等待方块定位';
@@ -1660,7 +1852,8 @@
         const supportsViews = Object.hasOwn(viewNames, s.view);
         el('simView').disabled = paused || postedView || !supportsViews;
         if (supportsViews && !requestedView) el('simView').value = s.view;
-        el('cameraXYZ').textContent = cameraMode ? '以当前镜头光心为原点' : valid ? formatPose(s) : '等待相机位姿';
+        el('cameraXYZ').textContent = cameraMode ? '以当前镜头光心为原点' : valid ? formatPose(s) :
+          baseMode && hasPose ? formatPose(s) + ' · 机械臂基座坐标' : '等待相机位姿';
         const info = [];
         if (s.device) info.push('推理设备 ' + s.device);
         if (s.model_name) info.push(s.model_name);
@@ -1726,6 +1919,8 @@
         } else if (connectionId && s.connection_id === connectionId) {
           s.connection = connection;
         }
+        if (s.frame_mode) stationFrame = s.frame_mode;
+        if (s.base_marker) markerDescribed = !!s.base_marker.configured;
         const def = [
           s.registered ?? initialFrame,
           s.calibrated ?? initialMode,
@@ -1941,7 +2136,7 @@
             saveToken(next); lose(next ? '正在连接视觉工位' : '视觉工位尚未启用', '');
           }
           el('connect').textContent = el('embeddedConnect').textContent = next ? '连接相机' : '启用视觉工位';
-          el('board').hidden = el('registration').hidden = !next;
+          el('board').hidden = el('registration').hidden = el('bmSheet').hidden = el('bmScreen').hidden = !next;
         },
         warehouse(available) {
           const select = el('sceneSource');

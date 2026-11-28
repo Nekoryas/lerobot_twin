@@ -334,7 +334,8 @@ def _handler(panel: Panel, stop_server: Callable[[], None]):
             return False
 
         def _observation(self, path):
-            routes = {"GET": {"/state"}, "POST": {"/view", "/frame-mode", "/registration/orient", "/arm-viewer"}}
+            routes = {"GET": {"/state"},
+                      "POST": {"/view", "/frame-mode", "/base-marker", "/registration/orient", "/arm-viewer"}}
             if path not in routes[self.command]:
                 return self._json({"error": "未知的观测接口"}, 404)
             conn = None
@@ -450,7 +451,7 @@ def _handler(panel: Panel, stop_server: Callable[[], None]):
     return Handler
 
 
-def make_server(twin_script: Path, env_python: Callable[[], str | None], port: int = 8765):
+def make_server(twin_script: Path, env_python: Callable[[], str | None], port: int = 8799):
     """Bind 127.0.0.1 (the first free port from `port`); returns (server, panel, url)."""
     panel = Panel(twin_script, env_python)
     server = None
@@ -468,7 +469,7 @@ def make_server(twin_script: Path, env_python: Callable[[], str | None], port: i
 
 
 def serve(
-    twin_script: Path, env_python: Callable[[], str | None], port: int = 8765, open_browser: bool = True
+    twin_script: Path, env_python: Callable[[], str | None], port: int = 8799, open_browser: bool = True
 ):
     server, panel, url = make_server(twin_script, env_python, port)
     print(f"[twin] control panel: {url}", flush=True)
