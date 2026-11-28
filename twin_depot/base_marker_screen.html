@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>底座码 · 让相机看这个屏幕</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; overflow: hidden; }
+  #marker {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    image-rendering: pixelated; image-rendering: crisp-edges; user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  #bar {
+    position: fixed; left: 50%; bottom: max(10px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 4px 12px;
+    max-width: 94vw; padding: 6px 12px; border-radius: 8px;
+    font: 14px/1.4 system-ui, sans-serif; color: #444; background: rgba(255, 255, 255, .6);
+    opacity: .3; transition: opacity .2s; touch-action: none;
+  }
+  #bar:hover { opacity: 1; }
+  #bar.hidden { display: none; }
+  #bar input { width: 150px; }
+  #bar button { font: inherit; padding: 3px 10px; }
+  #bar .hint { flex-basis: 100%; text-align: center; }
+</style>
+</head>
+<body>
+<img id="marker" src="marker.png" alt="底座码" draggable="false">
+<div id="bar">
+  <span>码的大小</span><input id="size" type="range" min="15" max="70" step="1" value="40"><span id="out">40%</span>
+  <button id="full" type="button">全屏</button>
+  <span class="hint">调好后轻点屏幕收起这一条。用尺子量黑色边框的边长，填到电脑上“底座码”面板的“边长”；图案的上方就是屏幕的上边。</span>
+</div>
+<script>
+  'use strict';
+  const marker = document.getElementById('marker'), bar = document.getElementById('bar');
+  const size = document.getElementById('size'), out = document.getElementById('out');
+  size.value = Math.min(70, Math.max(15, parseInt(new URLSearchParams(location.search).get('size'), 10) || 40));
+  function fit() {
+    const px = Math.round(Math.min(innerWidth, innerHeight) * size.value / 100);
+    marker.style.width = marker.style.height = px + 'px';
+    out.textContent = size.value + '%';
+  }
+  size.oninput = fit;
+  addEventListener('resize', fit);
+  fit();
+  document.getElementById('full').onclick = () => {
+    (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
+  };
+  document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) bar.classList.add('hidden'); fit(); });
+  document.addEventListener('click', (event) => { if (!event.target.closest('#bar')) bar.classList.toggle('hidden'); });
+  (async () => { try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch (_) {} })();
+</script>
+</body>
+</html>

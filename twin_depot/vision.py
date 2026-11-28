@@ -256,7 +256,26 @@ class Instrument:
                                     raw_x_mm=cube["x_mm"], raw_y_mm=cube["y_mm"], yaw_mod90_deg=cube["yaw_mod90_deg"])
 
 
-def handler(mode, device, token, ip, port, ca, phone_status=None):
+def _marker_reply(describe, path):
+    """(body, content type) of ``/marker`` (a page that shows the base marker on this very screen) or
+    ``/marker.png`` (the bare marker). ``describe`` returns the saved marker description; without one it is read
+    from the default workcell config, and failing that the defaults are shown."""
+    from . import base_marker
+
+    if describe is None:
+        def describe():
+            saved = json.loads((DATA / "workcell.json").read_text("utf-8-sig")).get("base_marker")
+            return base_marker.validate(saved) if saved else base_marker.DEFAULTS
+    try:
+        params = base_marker.validate(describe())
+    except (OSError, ValueError, cv2.error):
+        params = base_marker.DEFAULTS
+    if path == "/marker.png":
+        return base_marker.marker_bitmap(params), "image/png"
+    return (HERE / "base_marker_screen.html").read_bytes(), "text/html; charset=utf-8"
+
+
+def handler(mode, device, token, ip, port, ca, phone_status=None, marker_reply=None):
     class Handler(BaseHTTPRequestHandler):
         # Safari can reuse its TLS connection across frames.
         protocol_version = "HTTP/1.1"
@@ -280,6 +299,10 @@ def handler(mode, device, token, ip, port, ca, phone_status=None):
 
         def dispatch(self, post=False):
             path = urlsplit(self.path).path
+            if not post and path in ("/marker", "/marker.png"):
+                # Shows the base marker on this very screen (a phone, a tablet, another computer). It is a
+                # public picture: nothing about the station and no access to anything.
+                return self.send(*_marker_reply(marker_reply, path))
             if mode == "setup":
                 if not post and path == "/camera-root.cer":
                     return self.send(ca.read_bytes(), "application/x-x509-ca-cert")
@@ -357,13 +380,23 @@ def handler(mode, device, token, ip, port, ca, phone_status=None):
     return Handler
 
 
+def resolve_device(spec: str) -> str:
+    """`auto` (the default) picks the first GPU when PyTorch has one and falls back to the CPU otherwise;
+    anything else (`cpu`, `0`, `cuda:1`, ...) is passed on to the model as is."""
+    if spec != "auto":
+        return spec
+    import torch
+
+    return "cuda:0" if torch.cuda.is_available() else "cpu"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="iPhone LAN camera / 29 mm cube workbench")
     ap.add_argument("--ip", help="computer Wi-Fi IPv4 address")
     ap.add_argument("--local-camera", action="store_true", help="only serve localhost, for USB / virtual cameras")
     ap.add_argument("--port", type=int, default=8843, help="phone HTTPS port (setup: port-1, workstation: port+1)")
     ap.add_argument("--weights", type=Path, help="optional local FastSAM segmentation weights")
-    ap.add_argument("--device", default="cpu", help="cpu or a CUDA device such as 0")
+    ap.add_argument("--device", default="auto", help="auto: the GPU when PyTorch has one, else cpu (default); or cpu, or a CUDA device such as 0")
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args(argv)
     ip = "127.0.0.1" if args.local_camera else args.ip
@@ -380,13 +413,17 @@ def main(argv=None):
     DATA.mkdir(parents=True, exist_ok=True)
     if args.weights is not None and not args.weights.is_file():
         ap.error("weights file does not exist")
+    infer_device = resolve_device(args.device)
+    gpu = torch.cuda.get_device_name(0) if infer_device != "cpu" and torch.cuda.is_available() else None
+    print(f"[vision] inference device: {infer_device}" + (f" ({gpu})" if gpu else "") + f" [--device {args.device}]",
+          flush=True)
     model = FastSAM(str(args.weights or default_weights()))
     torch.set_num_threads(min(4, os.cpu_count() or 1))
 
     def predict(image, plane):
         # Crop to the calibrated workspace so a small cube gets more pixels at the model input.
         x, y, right, bottom = plane.crop
-        result = model.predict(image[y:bottom, x:right], imgsz=640, device=args.device,
+        result = model.predict(image[y:bottom, x:right], imgsz=640, device=infer_device,
                                retina_masks=True, conf=0.25, verbose=False)[0]
         return [] if result.masks is None else [p + [x, y] for p in result.masks.xy]
 

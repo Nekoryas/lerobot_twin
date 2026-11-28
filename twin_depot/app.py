@@ -25,6 +25,7 @@ import mujoco
 from . import layout
 from .autopilot import Autopilot
 from .game import Game
+from .joint_beacon import Publisher
 from .scene import build_scene
 from .sources import (
     DEFAULT_UDP_PORT,
@@ -317,6 +318,8 @@ class Session:
             hall=hall,
         )
         self.recorder = SessionRecorder(args.record) if args.record else None
+        # The vision workcell listens for these on loopback to pose its arm model with the real joints.
+        self.joint_beacon = Publisher()
         self.nsub = max(1, round(1.0 / FRAME_HZ / self.m.opt.timestep))
         self.frame_dt = self.nsub * self.m.opt.timestep
         self._last_sample_stamp = None
@@ -334,6 +337,7 @@ class Session:
             self.game.tele.source = self.source.name
 
     def stop(self) -> None:
+        self.joint_beacon.close()
         if self.source is not None:
             self.source.stop()
         if self.recorder:
@@ -358,6 +362,7 @@ class Session:
                 g.tele.source = f"{src.name} ERROR: {src.error[:40]}"
             if sample is not None and g.phase != "lobby":
                 g.set_target(sample.q)
+                self.joint_beacon.publish(sample.q, src.name)
             if sample is not None and self.recorder and sample.stamp != self._last_sample_stamp:
                 self.recorder.write(sample)
             self._last_sample_stamp = sample.stamp if sample else None

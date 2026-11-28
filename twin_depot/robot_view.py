@@ -20,17 +20,21 @@ from collections import deque
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import cv2
 import mujoco
 import numpy as np
 from PIL import Image
 
+from .base_marker import DEFAULTS as MARKER_DEFAULTS
+from .base_marker import Locator, draw as draw_base_marker, marker_png, validate as validate_marker
 from .cube_completion import EDGES, WEIGHTS as COMPLETION_WEIGHTS, Completion
 from .cube_observer import CubeObserver, FastObserver
 from .cube_pose import COLORS, HALF, camera_matrix
 from .cube_pose_tracking import DEPTH_HOLD_S, HOLD_S
 from .cube_trial_observer import load_trial
+from .joint_beacon import JOINTS, Listener
 from .screen_calibration import ScreenCalibration
 from .vision import DATA, FRESH_S, default_weights, handler, jpeg_url
 from .vision_tls import camera_tls
@@ -64,7 +68,7 @@ class Scene:
             root = ET.fromstring("<mujoco><worldbody/></mujoco>")
         world = root.find("worldbody")
         world.append(ET.fromstring('<light pos="0 0 1.2" dir="0 0 -1"/>'))
-        if frame_mode == "workcell":
+        if frame_mode in ("workcell", "base"):  # the robot base frame has the table top as its ground
             world.append(
                 ET.fromstring('<geom type="plane" pos="0 0 -.002" size="1 1 .01" rgba=".16 .20 .21 1"/>')
             )
@@ -99,8 +103,16 @@ class Scene:
         self.view.elevation = -19
         self.last_view = None
         self.ids = [self.m.body(f"tracked{i}").mocapid[0] for i in range(13)]
+        # With the arm model present it can be posed with the real arm's joint angles (see joint_beacon).
+        joints = [mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_JOINT, name) for name in JOINTS] if registered else []
+        self.qadr = [self.m.jnt_qposadr[i] for i in joints]
+        self.limits = np.array([self.m.jnt_range[i] for i in joints], dtype=float).reshape(-1, 2)
 
-    def draw(self, phone, cubes, view="overview", estimates=(), sources=()):
+    def draw(self, phone, cubes, view="overview", estimates=(), sources=(), joints=None):
+        """``joints``: the arm's six joint angles in rad, or None to show the model in its zero pose."""
+        if self.qadr:
+            angles = np.zeros(6) if joints is None else np.clip(np.asarray(joints, dtype=float)[:6], self.limits[:, 0], self.limits[:, 1])
+            self.d.qpos[self.qadr] = angles
         self.d.mocap_pos[self.ids] = [0, 0, -3]
         visible = [*cubes, *estimates][:12]
         poses = [phone] + [p for _, p in visible]
@@ -152,6 +164,11 @@ def reconstruct(detections, base_from_reference):
     return world_camera, [(name, world_camera @ pose @ to_center) for name, _, pose, _ in detections]
 
 
+def no_marker():
+    """Result of a base-marker search that has not located the marker (and never has, or not any more)."""
+    return dict(seen=False, held=False, corners=None, error_px=None, camera_from_base=None)
+
+
 class Workcell:
     def __init__(self, source, config_path, connection, device):
         self.source = source
@@ -181,6 +198,48 @@ class Workcell:
         self.quarter = None
         self.axis_epoch = secrets.token_hex(6)
         self.snap = {"status": "等待手机开始传输"}
+        # The ArUco marker on the robot base ("base" frame mode); None until its description is saved.
+        self.marker = self._make_marker()
+        self.marker_state = no_marker()
+        # The real arm's joint angles, published by a running shift on loopback (see joint_beacon).
+        self.joints: Listener | None = None
+        self.joint_error: str | None = None
+
+    def joint_listener(self):
+        """Created the first time it is needed; ``joint_error`` is set instead when the port cannot be bound."""
+        if self.joints is None and self.joint_error is None:
+            listener = Listener()
+            self.joint_error, self.joints = listener.error, None if listener.error else listener
+        return self.joints
+
+    def arm_joints(self):
+        """The real arm's joint angles (rad) while a shift is publishing them, else None."""
+        listener = self.joint_listener()
+        return listener.joints()[0] if listener else None
+
+    def arm_state(self):
+        """How the arm model in the 3-D scene is posed, for the page."""
+        if self.frame_mode != "base":
+            return {"mode": "static"}
+        listener = self.joint_listener()
+        if listener is None:
+            return {"mode": "unavailable", "note": self.joint_error}
+        q, age, source = listener.joints()
+        return {"mode": "live" if q is not None else "static", "age_s": round(age, 2), "source": source}
+
+    def _make_marker(self):
+        try:
+            return Locator(validate_marker(self.config["base_marker"])) if "base_marker" in self.config else None
+        except (ValueError, cv2.error):
+            return None
+
+    def configure_marker(self, raw):
+        """Check the operator's marker description, save it and use it from the next frame on."""
+        params = validate_marker(raw)
+        self.save("base_marker", params)
+        self.marker = Locator(params)
+        self.marker_state = no_marker()
+        return params
 
     def new_batch(self):
         return ScreenCalibration(self.config_path.parent / "screen-calibration" / secrets.token_hex(6))
@@ -333,8 +392,15 @@ class Workcell:
                 session=self.session,
                 revision=self.revision,
                 axis_epoch=self.axis_epoch,
-                base_configured="base_from_reference" in self.config,
-                registered=self.quarter is not None,
+                # In "base" mode the robot base is registered whenever its marker has been located.
+                base_configured=(self.marker is not None) if self.frame_mode == "base"
+                else "base_from_reference" in self.config,
+                registered=bool(snap.get("base_marker", {}).get("camera_from_base")) if self.frame_mode == "base"
+                else self.quarter is not None,
+                base_marker=dict(self.marker_state, configured=self.marker is not None,
+                                 params=self.marker.params if self.marker else None),
+                # From the frame, so that the page's "following / at rest" always matches the picture next to it.
+                arm=snap.get("arm", self.arm_state()),
                 frame_mode=self.frame_mode,
                 pipeline=self.pipeline,
                 box_only=self.pipeline == "fast" and getattr(self.fast_observer, "box_only", False),
@@ -356,6 +422,11 @@ class Workcell:
         if session != state["session"]:
             return {}
         return {"calibration": state["calibration"]["state"], "device": state["device"]}
+
+    def marker_reply(self):
+        """The marker description for ``/marker``: the page that shows the marker on a phone or a tablet."""
+        with self.lock:
+            return self.marker.params if self.marker else self.config.get("base_marker", MARKER_DEFAULTS)
 
     def idle(self, message):
         with self.lock:
@@ -448,6 +519,9 @@ def run_worker(cell, predict, stop):
                     view = cell.view
                     mode = cell.frame_mode
                     pipeline = cell.pipeline
+                    marker = cell.marker if mode == "base" else None
+                    arm_q = cell.arm_joints() if mode == "base" else None
+                    arm = cell.arm_state() if mode == "base" else {"mode": "static"}
                 if not frame.fresh:
                     cell.source.wait_next((sid, frame.seq))
                     continue
@@ -496,6 +570,7 @@ def run_worker(cell, predict, stop):
                 estimates = []
                 rigid_mode = pipeline == "fast" and getattr(fast_observer, "verify_pose", False)
                 pose_tracks = []
+                base_info = None
                 try:
                     current_profile = frame.profile
                     if (current_profile and intr and intr.get("capture_profile")
@@ -506,6 +581,7 @@ def run_worker(cell, predict, stop):
                             "相机、倍率或采集方式与标定不匹配。请切回原设置或为当前画面重新标定。"
                         )
                     k, dist = camera_matrix((source_h, source_w), intr)
+                    k_source = k  # the full resolution: the base marker is located in the undecimated frame
                     if reduced:
                         ratio = np.array(image.shape[1::-1]) / [source_w, source_h]
                         k = k.copy()
@@ -526,6 +602,16 @@ def run_worker(cell, predict, stop):
                         reference=mode == "workcell",
                         **({"source_jpeg": frame.jpeg} if pipeline == "precision" else {}),
                     )
+                    if marker is not None:
+                        if intr is None:
+                            raise ValueError("底座码定位需要实测相机内参，请先完成棋盘标定。")
+                        base_info = marker.locate(
+                            image if not reduced
+                            else cv2.imdecode(np.frombuffer(frame.jpeg, np.uint8),
+                                              cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION),
+                            k_source,
+                            dist,
+                        )
                     # The API rescales boxes and adds track data. Keep these
                     # changes out of the observer's inference-space history.
                     estimates = [dict(item) for item in active.estimates]
@@ -560,6 +646,11 @@ def run_worker(cell, predict, stop):
                         fast_observer.reset()
                     if intr and not calibrated:
                         calibration_note = "内参未适用 · 已暂停三维定位"
+                base_locked = base_info is not None and base_info["camera_from_base"] is not None
+                if base_info is not None:
+                    code = ("底座码保持上次位置" if base_info["held"] else "等待看到底座上的码") \
+                        if not base_info["seen"] else "底座码已定位"
+                    message = f"{code} · {message or '跟踪中'}"
                 ms = 1000 * (time.perf_counter() - t)
                 times.append(ms)
                 if not arrivals or frame.seq > arrivals[-1][0] and frame.stamp > arrivals[-1][1]:
@@ -579,7 +670,9 @@ def run_worker(cell, predict, stop):
                         tracker = Tracker()
                     revision = cell.revision
                     base = aligned_base(cell)
-                    registered = cell.quarter is not None
+                    registered = cell.quarter is not None or base_locked
+                    if base_info is not None:
+                        cell.marker_state = base_info
                 last_stamp = frame.stamp
                 previous = [(name, (points, pose)) for name, points, pose, _ in detections]
                 snap = {
@@ -598,13 +691,16 @@ def run_worker(cell, predict, stop):
                     "partial": partial,
                     "completions": estimates,
                     "stage": stage,
+                    "base_marker": base_info,
+                    "arm": arm,
                 }
                 annotate(image, visible, partial, reference=mode == "workcell")
                 display_poses = pose_tracks if rigid_mode else estimates
                 if rigid_mode:
                     snap["pose_tracks"] = pose_tracks
                     if pose_tracks and not estimates:
-                        snap["status"] = "遮挡中，显示短时轨迹估计"
+                        snap["status"] = "底座码已定位 · " if base_locked else ""
+                        snap["status"] += "遮挡中，显示短时轨迹估计"
                 for estimate in display_poses:
                     p = np.int32(np.rint(estimate["pixels"]))
                     source = estimate.get("source", "observed")
@@ -632,6 +728,11 @@ def run_worker(cell, predict, stop):
                             for field in ("image_segments", "image_vertices"):
                                 item[field] = ((np.asarray(item[field]) + 0.5) / ratio - 0.5).round(1).tolist()
                 cam = np.eye(4) if mode == "camera" else None
+                if mode == "base":
+                    if base_locked:
+                        cam = np.linalg.inv(np.asarray(base_info["camera_from_base"]))  # base_from_camera
+                    else:
+                        detections = []  # cubes can only be placed once the robot base is known
                 fused = []
                 if detections:
                     if mode == "camera":
@@ -639,6 +740,10 @@ def run_worker(cell, predict, stop):
                         offset = np.eye(4)
                         offset[2, 3] = -HALF
                         cubes = [(n, p @ offset) for n, _, p, _ in detections]
+                    elif mode == "base":
+                        offset = np.eye(4)
+                        offset[2, 3] = -HALF
+                        cubes = [(n, cam @ (p @ offset)) for n, _, p, _ in detections]
                     else:
                         cam, cubes = reconstruct(detections, base)
                     raw = [
@@ -659,17 +764,21 @@ def run_worker(cell, predict, stop):
                         row["pose"] = pose.tolist()
                         fused.append((row["color"], pose))
                     snap.update(
-                        rows=rows, history=history, camera_pose=cam.tolist() if mode == "workcell" else None
+                        rows=rows, history=history, camera_pose=cam.tolist() if mode != "camera" else None
                     )
-                elif mode == "camera":
+                elif cam is not None:
                     _, snap["history"] = tracker.update([], frame.stamp)
+                    if mode == "base":
+                        # No cube in view, but the base is known: report where the camera stands all the same.
+                        snap["camera_pose"] = cam.tolist()
                 inferred = (
                     []
                     if rigid_mode
                     else [{"color": r["color"], "xyz": r["camera_xyz"], "estimate": r} for r in estimates]
                 )
                 tracked, estimated_history = estimate_tracker.update(inferred, frame.stamp)
-                if cam is not None and (fused or display_poses):
+                # With the base marker the scene is worth drawing as soon as the base is known, cubes or not.
+                if cam is not None and (fused or display_poses or mode == "base"):
                     inferred_poses = [(r["color"], cam @ np.array(r["camera_pose"])) for r in display_poses]
                     try:
                         if scene is None or scene.registered != registered or scene.frame_mode != mode:
@@ -678,7 +787,7 @@ def run_worker(cell, predict, stop):
                                 scene = None
                             scene = Scene(registered, mode)
                         snap["sim"] = scene.draw(
-                            cam, fused, view, inferred_poses, [r["source"] for r in pose_tracks]
+                            cam, fused, view, inferred_poses, [r["source"] for r in pose_tracks], joints=arm_q
                         )
                     except (OSError, ValueError, RuntimeError, mujoco.FatalError) as exc:
                         snap["status"] = f"定位已更新，三维渲染失败：{exc}"
@@ -687,6 +796,9 @@ def run_worker(cell, predict, stop):
                     image = cv2.resize(
                         image, None, fx=preview_scale, fy=preview_scale, interpolation=cv2.INTER_AREA
                     )
+                if base_info is not None:
+                    # Drawn after the preview is resized: the marker corners refer to the full-resolution frame.
+                    draw_base_marker(image, base_info, marker, k_source, dist, image.shape[1] / source_w)
                 snap["image"] = jpeg_url(image)
                 result_at = time.perf_counter()
                 if rigid_mode:
@@ -738,7 +850,8 @@ def run_worker(cell, predict, stop):
 
 
 def desktop_handler(cell, token, phone_pair):
-    parent = handler("desk", cell.source, phone_pair, "127.0.0.1", 0, None, cell.phone_status)
+    parent = handler("desk", cell.source, phone_pair, "127.0.0.1", 0, None, cell.phone_status,
+                     marker_reply=cell.marker_reply)
     connection_id = secrets.token_hex(8)
     pages = {"/": "robot_view.html", "/board": "screen_board.html", "/registration": "registration.html"}
 
@@ -761,6 +874,15 @@ def desktop_handler(cell, token, phone_pair):
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     return
+            if self.path.startswith("/base-marker.png"):
+                # The sheet to print and fix to the robot base. Public like the pages: it tells nothing about the
+                # station.
+                with cell.lock:
+                    raw = cell.marker.params if cell.marker else cell.config.get("base_marker", MARKER_DEFAULTS)
+                return self.send(marker_png(validate_marker(raw)), "image/png")
+            if urlsplit(self.path).path in ("/marker", "/marker.png"):  # the page may carry ?size=…
+                # The marker shown on this very screen; answered by the camera handler below.
+                return super().do_GET()
             if self.path == "/camera":
                 return super().do_GET()
             if self.path in pages:
@@ -813,6 +935,7 @@ def desktop_handler(cell, token, phone_pair):
                 if self.path in (
                     "/view",
                     "/frame-mode",
+                    "/base-marker",
                     "/registration/preview",
                     "/registration/apply",
                     "/registration/orient",
@@ -824,20 +947,28 @@ def desktop_handler(cell, token, phone_pair):
                     obj = json.loads(self.rfile.read(length))
                     if not isinstance(obj, dict):
                         raise ValueError("配准输入需要 JSON 对象")
+                    if self.path == "/base-marker":
+                        with cell.lock:
+                            return self.send({"ok": True, "params": cell.configure_marker(obj)})
                     if self.path == "/frame-mode":
                         mode = obj.get("mode")
-                        pipeline = obj.get("pipeline", "fast" if mode == "camera" else "precision")
-                        if mode not in ("camera", "workcell"):
-                            raise ValueError("请选择相机或工位坐标")
+                        pipeline = obj.get("pipeline", "fast" if mode in ("camera", "base") else "precision")
+                        if mode not in ("camera", "workcell", "base"):
+                            raise ValueError("请选择相机、工位或底座码坐标")
                         if pipeline not in ("fast", "precision") or (
                             mode == "workcell" and pipeline == "fast"
                         ):
                             raise ValueError("工位坐标请选择精测模式")
+                        if mode == "base" and pipeline != "fast":
+                            raise ValueError("底座码坐标请选择实时定位模式")
                         with cell.lock:
+                            if mode == "base" and cell.marker is None:
+                                raise ValueError("请先填写底座码的边长、位置和朝向")
                             if (cell.frame_mode, cell.pipeline) != (mode, pipeline):
                                 cell.frame_mode = mode
                                 cell.pipeline = pipeline
                                 cell.reset_reference()
+                                cell.marker_state = no_marker()  # only sought in "base" mode
                                 cell.snap = {"status": "坐标系已切换，等待新帧"}
                         return self.send({"mode": mode, "pipeline": pipeline})
                     if self.path == "/view":
@@ -869,6 +1000,18 @@ def setup_qr(url):
     qr = cv2.copyMakeBorder(qr, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
     qr = cv2.resize(qr, None, fx=5, fy=5, interpolation=cv2.INTER_NEAREST)
     return "data:image/png;base64," + base64.b64encode(cv2.imencode(".png", qr)[1]).decode()
+
+
+def describe_screen_page(connection):
+    """Note in ``connection`` the page that shows the base marker on a screen of its own (``/marker``), with a QR
+    code of its address that a tablet can scan. Only a station that cameras reach over the LAN has such an address
+    (the QR code of the ``连接相机`` dialog leads to the camera page, not to this one); for a camera plugged into this
+    computer nothing changes."""
+    setup = connection.get("setup_url")
+    if setup:
+        connection["marker_url"] = setup.rstrip("/") + "/marker"
+        connection["marker_qr"] = setup_qr(connection["marker_url"])
+    return connection
 
 
 def build_predictor(device, weights, variant="auto"):
@@ -947,6 +1090,7 @@ def main(argv=None):
     if connection.get("camera_url"):
         connection["join_url"] = connection["camera_url"] + "#" + phone_pair
         connection["setup_qr"] = setup_qr(connection["join_url"])
+        describe_screen_page(connection)
     connection["transport"] = "direct"
     with ExitStack() as stack:
         # Bind all requested sockets before loading the model or announcing a usable service.
@@ -969,7 +1113,8 @@ def main(argv=None):
             for mode, listen in (("setup", port - 1), ("phone", port)):
                 srv = stack.enter_context(
                     ThreadingHTTPServer(
-                        (ip, listen), handler(mode, source, phone_pair, ip, port, ca, cell.phone_status)
+                        (ip, listen), handler(mode, source, phone_pair, ip, port, ca, cell.phone_status,
+                                              marker_reply=cell.marker_reply)
                     )
                 )
                 if mode == "phone":
@@ -1026,7 +1171,7 @@ def main(argv=None):
             console = console_url()
             if not console:
                 panel_server, panel, console = make_server(
-                    Path(__file__).resolve().parents[1] / "twin.py", cached_env_python(), 8765)
+                    Path(__file__).resolve().parents[1] / "twin.py", cached_env_python(), 8799)
                 stack.enter_context(panel_server)
                 stack.enter_context(announce_console(panel_server))
                 threading.Thread(target=panel_server.serve_forever, daemon=True).start()
