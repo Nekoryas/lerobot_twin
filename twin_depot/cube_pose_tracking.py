@@ -196,7 +196,9 @@ class RigidCubeTracker:
     def compensate(self, poses, result_at):
         by_id = {t.ident: t for t in self.tracks}
         for p in poses:
-            t = by_id[p["track_id"]]
+            t = by_id.get(p["track_id"])
+            if t is None:  # a remembered cube (cube_memory) has no optical track to extrapolate
+                continue
             age = result_at - t.bearing.at
             if p["source"] == "observed" and t.good_depths >= 3 and 0 <= age <= PREDICT_S:
                 z = float(t.depth.forecast(result_at))

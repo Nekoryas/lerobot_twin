@@ -166,7 +166,8 @@ def test_the_small_search_window_agrees_with_a_full_frame_search():
 
 def test_no_marker_means_no_pose():
     result = bm.Locator(PARAMS).locate(np.full((720, 1280), 255, np.uint8), K, None)
-    assert result == {"seen": False, "held": False, "corners": None, "error_px": None, "camera_from_base": None}
+    expected = {"seen": False, "held": False, "corners": None, "error_px": None, "camera_from_base": None}
+    assert {k: result[k] for k in expected} == expected and not result["locked"]
 
 
 def test_marker_png_prints_at_the_true_size_and_scans():

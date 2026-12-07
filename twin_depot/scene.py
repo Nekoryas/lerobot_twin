@@ -329,7 +329,9 @@ def _hall(x: _Xml, rng: random.Random) -> None:
 
 def _workbench(x: _Xml) -> None:
     (cx, cy), (sx, sy) = layout.TABLE_CENTER, layout.TABLE_SIZE
-    x.box("table_top", (cx, cy, -0.02), (sx / 2, sy / 2, 0.02), material="mat_table", deco=False)
+    # conaffinity 3: the table stops parcels (bit 1) and the arm (bit 2, see ARM_COLLISION_BIT)
+    x.box("table_top", (cx, cy, -0.02), (sx / 2, sy / 2, 0.02), material="mat_table", deco=False,
+          extra='conaffinity="3"')
     x.box(None, (cx, cy, -0.0395), (sx / 2 + 0.01, sy / 2 + 0.01, 0.0005), rgba=(0.15, 0.15, 0.16, 1))
     for lx in (-1, 1):
         for ly in (-1, 1):
@@ -483,8 +485,9 @@ def _buttons(x: _Xml) -> None:
             f'<body name="button_{b.key}" pos="{_f(cx, cy, b.base_h)}">'
             f'<joint name="button_{b.key}" type="slide" axis="0 0 1" range="{_f(-b.travel, 0.0)}" stiffness="150" '
             'damping="1.5" springref="0.0007" armature="0.002"/>'
+            # conaffinity 3: the sprung cap yields to the arm (bit 2) instead of blocking it
             f'<geom name="button_{b.key}_cap" class="env" type="cylinder" pos="0 0 0.006" size="{_f(b.radius, 0.006)}" '
-            f'mass="0.01" rgba="{dark}"/>'
+            f'mass="0.01" rgba="{dark}" conaffinity="3"/>'
             f'<geom class="deco" type="cylinder" pos="0 0 0.0125" size="{_f(b.radius * 0.8, 0.0006)}" rgba="{_f(*b.rgba)}" '
             'material="mat_glow"/></body>',
         ]
@@ -828,11 +831,29 @@ class SceneIndex:
 HALLS = ("builtin", "isaac")
 
 
+ARM_COLLISION_BIT = 2
+
+
+def _arm_passes_props(robot: dict[str, list[ET.Element]]) -> None:
+    """The real workcell has no belt or bins: let the twin arm pass through them, so that it never gets stuck
+    on something the real arm cannot feel. The arm's colliders move to their own collision bit, which only the
+    table top, the parcels and the sprung call-button caps (they yield rather than block) accept (MuJoCo collides two geoms when ``contype`` of one
+    shares a bit with ``conaffinity`` of the other)."""
+    bit = str(ARM_COLLISION_BIT)
+    for body in robot["body"]:
+        for geom in body.iter("geom"):
+            if geom.get("class") == "collision" and geom.get("contype") != "0":
+                geom.set("contype", bit)
+                geom.set("conaffinity", bit)
+
+
 def build_scene(
-    seed: int = 3, verbose: bool = True, shadows: bool = True, hall: str = "builtin"
+    seed: int = 3, verbose: bool = True, shadows: bool = True, hall: str = "builtin", solid_props: bool = False
 ) -> tuple[mujoco.MjModel, SceneIndex, Path]:
     mjcf = ensure_so101_assets(verbose=verbose)
     robot = _robot_parts(mjcf)
+    if not solid_props:
+        _arm_passes_props(robot)
     tex = build_textures(BUILD_DIR / "textures")
     x = _Xml()
     rng = random.Random(seed)
@@ -870,7 +891,7 @@ def build_scene(
 {dump(robot["default"])}
     <default class="deco"><geom contype="0" conaffinity="0" group="1"/></default>
     <default class="env"><geom contype="1" conaffinity="1" group="0" friction="0.9 0.01 0.001"/></default>
-    <default class="parcel"><geom contype="1" conaffinity="1" group="0" condim="4" friction="1.3 0.02 0.002"
+    <default class="parcel"><geom contype="1" conaffinity="3" group="0" condim="4" friction="1.3 0.02 0.002"
       solref="0.004 1" priority="1"/></default>
   </default>
   <asset>

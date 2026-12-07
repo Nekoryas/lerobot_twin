@@ -21,6 +21,7 @@ from __future__ import annotations
 import collections
 import io
 import math
+import os
 
 import cv2
 import numpy as np
@@ -34,6 +35,18 @@ BASE_PLATE_MM = np.float32([[-22.4, -55.5, 0.0], [64.6, -55.5, 0.0], [64.6, 55.5
 AXIS_MM = 80.0
 SMOOTH_FRAMES = 15
 MOVED_MM, MOVED_DEG = 40.0, 15.0
+# Locate once: with the phone on a stand the base never moves in the picture, so after LOCK_FRAMES agreeing
+# sightings the pose is frozen and occlusions can no longer disturb it. A camera that really moved shows up as
+# RELOCK_FRAMES consecutive sightings away from the frozen pose (RELOCK_MM / RELOCK_DEG), which starts over.
+# TWIN_MARKER_LOCK=0 restores the continuous, smoothed tracking (a hand-held phone).
+LOCK = os.environ.get("TWIN_MARKER_LOCK", "1") != "0"
+LOCK_FRAMES = 30
+LOCK_SPREAD_MM, LOCK_SPREAD_DEG = 4.0, 1.0   # floors: the inlier gate widens with the measured per-frame noise
+LOCK_INLIERS = 0.6                           # share of the window that must agree
+LOCK_MAX_ERROR_PX = 1.5
+RELOCK_FRAMES, RELOCK_MM, RELOCK_DEG = 8, 8.0, 2.0
+FULL_SCAN_EVERY = 5  # frames between whole-frame searches while some configured marker is not in view
+RELOCK_PX = 8.0   # mean distance of the seen corners from where the locked pose puts them, for a moved camera
 
 
 def dictionary(name: str):
@@ -66,7 +79,23 @@ def validate(raw) -> dict:
     center = [_number(value, label, -3000, 3000)
               for value, label in zip(center, ("码中心 X", "码中心 Y", "码中心 Z"), strict=True)]
     heading = _number(raw.get("heading_deg", DEFAULTS["heading_deg"]), "码的朝向（°）", -360, 360)
-    return {"dictionary": name, "id": marker_id, "side_mm": side, "center_mm": center, "heading_deg": heading}
+    out = {"dictionary": name, "id": marker_id, "side_mm": side, "center_mm": center, "heading_deg": heading}
+    if raw.get("markers"):
+        # Several markers fixed on the base, solved together: their spread, not their size, sets the accuracy.
+        if not isinstance(raw["markers"], list) or len(raw["markers"]) > 12:
+            raise ValueError("markers 需要是最多 12 个码的列表")
+        markers = [validate({**{k: v for k, v in item.items() if k != "markers"}, "dictionary": name})
+                   for item in raw["markers"] if isinstance(item, dict)]
+        if len({m["id"] for m in markers}) != len(markers) or len(markers) != len(raw["markers"]):
+            raise ValueError("每个码需要一个不同的 ID")
+        out = {**{k: markers[0][k] for k in ("id", "side_mm", "center_mm", "heading_deg")}, "dictionary": name,
+               "markers": [{k: m[k] for k in ("id", "side_mm", "center_mm", "heading_deg")} for m in markers]}
+    return out
+
+
+def marker_list(params: dict) -> list[dict]:
+    """The markers a description stands for: its ``markers`` list, or the single marker it describes."""
+    return params.get("markers") or [{k: params[k] for k in ("id", "side_mm", "center_mm", "heading_deg")}]
 
 
 def base_from_marker(params: dict) -> np.ndarray:
@@ -99,40 +128,65 @@ class Locator:
         self.pose: np.ndarray | None = None
         self._corners: np.ndarray | None = None  # last seen corners, full-resolution pixels: the next search window
         self._window: collections.deque = collections.deque(maxlen=SMOOTH_FRAMES)
-        self._marker_from_base = np.linalg.inv(base_from_marker(params))
-        half = params["side_mm"] / 2
-        # Marker frame corners in the order OpenCV reports them: top-left, top-right, bottom-right, bottom-left.
-        self._object = np.float32([[-half, -half, 0.0], [half, -half, 0.0], [half, half, 0.0], [-half, half, 0.0]])
+        self.locked = False
+        self._samples: list[np.ndarray] = []      # sightings collected towards the lock
+        self._away = 0                             # consecutive sightings away from the locked pose
+        self._agree = 0                            # sightings that agree, towards the lock
+        self._sample_ids: frozenset = frozenset()  # the marker set the gathered sightings were made of
+        self._lock_ids: frozenset = frozenset()    # ... and the set the lock was made of
+        self._stale = 0                            # sightings skipped for showing fewer markers
+        self._noise_mm, self._noise_deg = 0.0, 0.0  # per-sighting scatter measured when it locked
+        # Per marker id: its corners in its own frame (OpenCV order: top-left, top-right, bottom-right,
+        # bottom-left), the same corners in the base frame, and base_from_marker.
+        self._seen_ids: set[int] = set()
+        self._frame_no = 0
+        self._targets = {}
+        for item in marker_list(params):
+            half = item["side_mm"] / 2
+            local = np.float64([[-half, -half, 0.0], [half, -half, 0.0], [half, half, 0.0], [-half, half, 0.0]])
+            b_m = base_from_marker(item)
+            self._targets[int(item["id"])] = (local, local @ b_m[:3, :3].T + b_m[:3, 3], b_m)
         parameters = cv2.aruco.DetectorParameters()
         parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         parameters.cornerRefinementWinSize = 5
         self._detector = cv2.aruco.ArucoDetector(dictionary(params["dictionary"]), parameters)
 
-    def _pick(self, gray: np.ndarray, offset: tuple[int, int]) -> np.ndarray | None:
+    def _pick(self, gray: np.ndarray, offset: tuple[int, int]) -> dict[int, np.ndarray]:
         corners, ids, _ = self._detector.detectMarkers(gray)
-        best = None
+        found: dict[int, np.ndarray] = {}
         if ids is not None:
             for points, marker_id in zip(corners, ids.ravel(), strict=True):
-                if int(marker_id) == self.params["id"]:
-                    found = points.reshape(4, 2).astype(np.float64) + np.float64(offset)
-                    if best is None or cv2.contourArea(found) > cv2.contourArea(best):
-                        best = found
-        return best
+                if int(marker_id) in self._targets:
+                    quad = points.reshape(4, 2).astype(np.float64) + np.float64(offset)
+                    best = found.get(int(marker_id))
+                    if best is None or cv2.contourArea(quad.astype(np.float32)) > cv2.contourArea(best.astype(np.float32)):
+                        found[int(marker_id)] = quad
+        return found
 
-    def _search(self, gray: np.ndarray) -> np.ndarray | None:
-        found = None
+    def _search(self, gray: np.ndarray) -> dict[int, np.ndarray]:
+        found: dict[int, np.ndarray] = {}
         if self._corners is not None:
             # The base and the camera stand still: look around the last corners first, which is far cheaper than
-            # scanning the whole frame, and fall back to the full frame when it is not there.
+            # scanning the whole frame, and fall back to the full frame when fewer markers turn up there.
             x, y, width, height = cv2.boundingRect(self._corners.astype(np.float32))
             margin = max(24, round(0.6 * max(width, height)))
             rows, columns = gray.shape[:2]
             x0, y0, x1, y1 = max(0, x - margin), max(0, y - margin), min(columns, x + width + margin), min(rows, y + height + margin)
             if x1 > x0 and y1 > y0:
                 found = self._pick(gray[y0:y1, x0:x1], (x0, y0))
-        if found is None:
-            found = self._pick(gray, (0, 0))
-        self._corners = found
+        # Scan the whole frame when the window lost a marker it had, and every few frames while any configured
+        # marker is missing (one hidden by the arm earlier may be back somewhere outside the window).
+        self._frame_no += 1
+        if (len(found) < max(1, len(self._seen_ids))
+                or (len(found) < len(self._targets) and self._frame_no % FULL_SCAN_EVERY == 0)):
+            whole = self._pick(gray, (0, 0))
+            if len(whole) > len(found):
+                found = whole
+        if found:
+            self._seen_ids = set(found)
+            self._corners = np.vstack(list(found.values()))
+        else:
+            self._corners = None
         return found
 
     def _offer(self, transform: np.ndarray) -> None:
@@ -145,27 +199,118 @@ class Locator:
         self.pose[:3, :3] = _orthonormal(np.mean([t[:3, :3] for t in self._window], axis=0))
         self.pose[:3, 3] = np.mean([t[:3, 3] for t in self._window], axis=0)
 
+    def _offer_locked(self, transform: np.ndarray, error_px: float, ids=frozenset(), drift_px=None) -> None:
+        """Locate-once mode: gather sightings, freeze the robust mean of those that agree, and only start over when
+        the camera has evidently moved. The agreement gate adapts to the detection noise (a small or oblique
+        marker scatters by a centimetre from frame to frame; thirty averaged sightings still pin it to ~2 mm).
+
+        With several markers only sightings of the fullest set build the lock: a frame where the arm hides some
+        of them gives a much rougher pose (one small marker alone is off by centimetres). Once locked, a moved
+        camera is judged in pixels (``drift_px``: how far the corners in view lie from where the locked pose
+        projects them), which holds however few markers are in view."""
+        ids = frozenset(ids)
+        if self.locked:
+            if drift_px is not None:
+                moved = drift_px > RELOCK_PX
+            else:
+                change = np.linalg.inv(self.pose) @ transform
+                moved = (np.linalg.norm(change[:3, 3]) > max(RELOCK_MM, 3 * self._noise_mm)
+                         or _angle(change[:3, :3]) > max(RELOCK_DEG, 3 * self._noise_deg))
+            self._away = self._away + 1 if moved else 0
+            if self._away >= RELOCK_FRAMES:      # a real move, not one odd frame: locate again from here
+                self.locked, self._samples, self._away = False, [], 0
+                self._sample_ids, self._lock_ids = frozenset(), frozenset()
+            else:
+                return
+        if error_px > LOCK_MAX_ERROR_PX:
+            return
+        if ids != self._sample_ids:
+            fuller = len(ids) > len(self._sample_ids) or ids > self._sample_ids
+            self._stale += 1
+            if not (fuller or not self._samples or self._stale > 4 * LOCK_FRAMES):
+                return                           # fewer markers than the sightings gathered so far: skip it
+            self._samples, self._sample_ids, self._agree = [], ids, 0
+        self._stale = 0
+        self._samples.append(transform)
+        if self.pose is None or len(self._samples) < 3:
+            self.pose = transform.copy()         # a provisional pose while the lock is being gathered
+        samples = self._samples[-2 * LOCK_FRAMES:]
+        centre = np.median([t[:3, 3] for t in samples], axis=0)
+        reference = samples[int(np.argmin([np.linalg.norm(t[:3, 3] - centre) for t in samples]))]
+        dist_mm = np.array([np.linalg.norm(t[:3, 3] - centre) for t in samples])
+        dist_deg = np.array([_angle(reference[:3, :3].T @ t[:3, :3]) for t in samples])
+        gate_mm = max(LOCK_SPREAD_MM, 2.5 * float(np.median(dist_mm)))
+        gate_deg = max(LOCK_SPREAD_DEG, 2.5 * float(np.median(dist_deg)))
+        agree = [t for t, a, b in zip(samples, dist_mm, dist_deg) if a <= gate_mm and b <= gate_deg] or [reference]
+        pose = np.eye(4)
+        pose[:3, :3] = _orthonormal(np.mean([t[:3, :3] for t in agree], axis=0))
+        pose[:3, 3] = np.mean([t[:3, 3] for t in agree], axis=0)
+        self.pose = pose
+        self._agree = len(agree)
+        if len(agree) >= LOCK_FRAMES and len(agree) >= LOCK_INLIERS * len(samples):
+            self.locked, self._samples, self._lock_ids = True, [], self._sample_ids
+            self._noise_mm, self._noise_deg = gate_mm / 2.5, gate_deg / 2.5
+        elif len(self._samples) > 4 * LOCK_FRAMES:  # never settles (camera moving): keep the latest only
+            self._samples = self._samples[-LOCK_FRAMES:]
+
     def locate(self, image: np.ndarray, k: np.ndarray, dist) -> dict:
         """Locate the base in a full-resolution frame given the matching intrinsics."""
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
         corners = self._search(gray)
-        held = corners is None
+        held = not corners
+        error_px = None
         if not held:
+            ids = sorted(corners)
+            image_pts = np.vstack([corners[i] for i in ids])
+            base_pts = np.vstack([self._targets[i][1] for i in ids])
             try:
-                ok, rvec, tvec = cv2.solvePnP(self._object, corners, k, dist, flags=cv2.SOLVEPNP_IPPE)
-                if ok:
-                    rvec, tvec = cv2.solvePnPRefineLM(self._object, corners, k, dist, rvec, tvec)
+                if len(ids) == 1:                 # a single planar marker: IPPE in its own frame
+                    local, _, b_m = self._targets[ids[0]]
+                    ok, rvec, tvec = cv2.solvePnP(local, image_pts, k, dist, flags=cv2.SOLVEPNP_IPPE)
+                    if ok:
+                        rvec, tvec = cv2.solvePnPRefineLM(local, image_pts, k, dist, rvec, tvec)
+                        c_m = np.eye(4)
+                        c_m[:3, :3], c_m[:3, 3] = cv2.Rodrigues(rvec)[0], tvec.ravel()
+                        c_b = c_m @ np.linalg.inv(b_m)
+                elif np.ptp(base_pts[:, 2]) < 0.5:   # several markers on one horizontal face: planar IPPE
+                    z0 = float(base_pts[0, 2])
+                    flat = base_pts - [0.0, 0.0, z0]
+                    ok, rvec, tvec = cv2.solvePnP(flat, image_pts, k, dist, flags=cv2.SOLVEPNP_IPPE)
+                    if ok:
+                        rvec, tvec = cv2.solvePnPRefineLM(flat, image_pts, k, dist, rvec, tvec)
+                        c_b = np.eye(4)
+                        c_b[:3, :3] = cv2.Rodrigues(rvec)[0]
+                        c_b[:3, 3] = tvec.ravel() - c_b[:3, :3] @ [0.0, 0.0, z0]
+                else:                             # markers at several heights: every corner in one 3-D solve
+                    ok, rvec, tvec = cv2.solvePnP(base_pts, image_pts, k, dist, flags=cv2.SOLVEPNP_SQPNP)
+                    if ok:
+                        rvec, tvec = cv2.solvePnPRefineLM(base_pts, image_pts, k, dist, rvec, tvec)
+                        c_b = np.eye(4)
+                        c_b[:3, :3], c_b[:3, 3] = cv2.Rodrigues(rvec)[0], tvec.ravel()
             except cv2.error:
                 ok = False
             held = not ok
             if ok:
-                transform = np.eye(4)
-                transform[:3, :3], transform[:3, 3] = cv2.Rodrigues(rvec)[0], tvec.ravel()
-                projected, _ = cv2.projectPoints(self._object, rvec, tvec, k, dist)
-                self._offer(transform @ self._marker_from_base)
-        result = dict(seen=not held, held=held and self.pose is not None, corners=None if held else corners.tolist(),
-                      error_px=None if held else round(float(np.linalg.norm(projected.reshape(4, 2) - corners, axis=1).mean()), 2),
-                      camera_from_base=None if self.pose is None else self.pose.tolist())
+                cam = base_pts @ c_b[:3, :3].T + c_b[:3, 3]
+                projected, _ = cv2.projectPoints(cam, np.zeros(3), np.zeros(3), k, dist)
+                error_px = float(np.linalg.norm(projected.reshape(-1, 2) - image_pts, axis=1).mean())
+                if LOCK:
+                    drift = None
+                    if self.locked:                # where the locked pose puts the corners seen now
+                        locked_cam = base_pts @ self.pose[:3, :3].T + self.pose[:3, 3]
+                        expected, _ = cv2.projectPoints(locked_cam, np.zeros(3), np.zeros(3), k, dist)
+                        drift = float(np.linalg.norm(expected.reshape(-1, 2) - image_pts, axis=1).mean())
+                    self._offer_locked(c_b, error_px, ids, drift)
+                else:
+                    self._offer(c_b)
+        first = None if held else corners[sorted(corners)[0]]
+        result = dict(seen=not held, held=held and self.pose is not None, corners=None if held else first.tolist(),
+                      all_corners=None if held else [corners[i].tolist() for i in sorted(corners)],
+                      seen_ids=[] if held else sorted(corners),
+                      error_px=None if held or error_px is None else round(error_px, 2),
+                      camera_from_base=None if self.pose is None else self.pose.tolist(),
+                      locked=self.locked, lock_progress=None if not LOCK or self.locked
+                      else min(LOCK_FRAMES, self._agree) / LOCK_FRAMES)
         return result
 
     def project(self, points, k: np.ndarray, dist, scale: float = 1.0) -> np.ndarray:
@@ -178,8 +323,8 @@ class Locator:
 
 def draw(image: np.ndarray, result: dict, locator: Locator, k: np.ndarray, dist, scale: float = 1.0) -> None:
     """Outline the marker, and draw the robot base frame and plate where the current estimate puts them."""
-    if result.get("corners"):
-        corners = np.int32(np.rint(np.asarray(result["corners"]) * scale))
+    for quad in result.get("all_corners") or ([result["corners"]] if result.get("corners") else []):
+        corners = np.int32(np.rint(np.asarray(quad) * scale))
         color = (60, 200, 255) if result["seen"] else (150, 150, 150)
         cv2.polylines(image, [corners], True, color, 2, cv2.LINE_AA)
         cv2.circle(image, tuple(corners[0]), 4, color, -1, cv2.LINE_AA)  # the printed top-left corner

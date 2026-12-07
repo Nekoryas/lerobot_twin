@@ -83,6 +83,11 @@ def capture_profile(raw, source):
     if not isinstance(camera_key, str) or not re.fullmatch(r"[0-9a-f]{32}", camera_key):
         raise ValueError("相机配置标识无效")
     profile = dict(version=1, source=source, camera_key=camera_key)
+    lens_key = raw.get("lens_key")
+    if lens_key is not None:
+        if not isinstance(lens_key, str) or not re.fullmatch(r"[0-9a-f]{32}", lens_key):
+            raise ValueError("相机配置标识无效")
+        profile["lens_key"] = lens_key
     angle = raw.get("screen_angle")
     if angle is not None:
         if type(angle) is not int or angle not in (-90, 0, 90, 180, 270):
@@ -104,6 +109,25 @@ def capture_profile(raw, source):
             raise ValueError("相机配置中的镜头方向或裁切模式无效")
         profile[key] = value
     return profile
+
+
+IDENTITY_KEYS = ("camera_key", "lens_key")
+
+
+def same_capture(saved, now):
+    """Whether a frame's capture profile matches the one the intrinsics were measured with.
+
+    The browser's camera_key is tied to the page's address, so after the computer gets a new Wi-Fi IP the same
+    lens arrives with a new key. The lens_key (lens name, facing, phone screen) survives that: either key
+    matching identifies the lens; zoom, sizes, orientation and the rest must still be equal."""
+    if not saved or not now:
+        return saved == now
+    if {k: v for k, v in saved.items() if k not in IDENTITY_KEYS} != {
+            k: v for k, v in now.items() if k not in IDENTITY_KEYS}:
+        return False
+    if saved.get("camera_key") == now.get("camera_key"):
+        return True
+    return bool(saved.get("lens_key")) and saved.get("lens_key") == now.get("lens_key")
 
 
 class Instrument:

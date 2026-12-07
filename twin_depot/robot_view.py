@@ -36,11 +36,66 @@ from .cube_pose_tracking import DEPTH_HOLD_S, HOLD_S
 from .cube_trial_observer import load_trial
 from .joint_beacon import JOINTS, Listener
 from .screen_calibration import ScreenCalibration
-from .vision import DATA, FRESH_S, default_weights, handler, jpeg_url
+from .vision import DATA, FRESH_S, default_weights, handler, jpeg_url, same_capture
 from .vision_tls import camera_tls
 from .workcell_registration import preview_registration
 from .workcell_source import LatestFrames
 from .workcell_tracking import Tracker
+from .table_plane import plane_from_base
+from .cube_memory import CubeMemory
+
+# Resting cubes take their pose from the table plane once the base marker is located (TWIN_TABLE_PLANE=0: off).
+TABLE_PLANE = os.environ.get("TWIN_TABLE_PLANE", "1") != "0"
+# Cubes on the table are remembered through occlusion by the arm or a hand (TWIN_CUBE_MEMORY=0: off).
+CUBE_MEMORY = os.environ.get("TWIN_CUBE_MEMORY", "1") != "0"
+_ARM = []
+
+
+def _arm_model():
+    """The SO-101 model for arm occlusion and grip tracking, loaded once; None if it cannot be loaded."""
+    if not _ARM:
+        try:
+            from .arm_silhouette import ArmModel
+
+            _ARM.append(ArmModel())
+        except Exception as exc:  # noqa: BLE001 - the memory still works without arm reasoning
+            print(f"[workcell] arm model unavailable, cube memory without arm occlusion: {exc}", flush=True)
+            _ARM.append(None)
+    return _ARM[0]
+# Opt-in diagnostics: TWIN_RECORD_DIR=<folder> saves every processed source JPEG with its
+# detections (frames.jsonl), so jitter can be replayed and inspected offline.
+RECORD_DIR = Path(os.environ["TWIN_RECORD_DIR"]) if os.environ.get("TWIN_RECORD_DIR") else None
+RECORD_MAX = int(os.environ.get("TWIN_RECORD_MAX", "6000"))
+_record_count = 0
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _record_frame(frame, source_w, source_h, reduced, k, dist, estimates, pose_tracks, stage):
+    global _record_count
+    if _record_count >= RECORD_MAX:
+        return
+    _record_count += 1
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"{_record_count:06d}.jpg"
+    (RECORD_DIR / name).write_bytes(frame.jpeg)
+    row = {
+        "file": name, "seq": frame.seq, "stamp": frame.stamp, "source_size": [source_w, source_h],
+        "reduced": reduced, "k": k, "dist": dist, "stage": stage,
+        "estimates": estimates, "pose_tracks": pose_tracks,
+    }
+    with open(RECORD_DIR / "frames.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(_jsonable(row), ensure_ascii=False) + "\n")
 
 
 def transform(value):
@@ -198,6 +253,7 @@ class Workcell:
         self.quarter = None
         self.axis_epoch = secrets.token_hex(6)
         self.snap = {"status": "等待手机开始传输"}
+        self.cube_memory = None  # remembered cubes in the base frame (base marker mode), see cube_memory.py
         # The ArUco marker on the robot base ("base" frame mode); None until its description is saved.
         self.marker = self._make_marker()
         self.marker_state = no_marker()
@@ -353,7 +409,7 @@ class Workcell:
             if stamp is not None:
                 snap["age_ms"] = round((now - stamp) * 1000)
                 stale_hold = any(
-                    p["source"] != "observed"
+                    p["source"] in ("predicted", "held", "depth_hold")
                     and (
                         p["missing_ms"] + snap["age_ms"] > HOLD_S * 1000
                         or p["depth_age_ms"] + snap["age_ms"] > DEPTH_HOLD_S * 1000
@@ -395,7 +451,7 @@ class Workcell:
                 # In "base" mode the robot base is registered whenever its marker has been located.
                 base_configured=(self.marker is not None) if self.frame_mode == "base"
                 else "base_from_reference" in self.config,
-                registered=bool(snap.get("base_marker", {}).get("camera_from_base")) if self.frame_mode == "base"
+                registered=bool((snap.get("base_marker") or {}).get("camera_from_base")) if self.frame_mode == "base"
                 else self.quarter is not None,
                 base_marker=dict(self.marker_state, configured=self.marker is not None,
                                  params=self.marker.params if self.marker else None),
@@ -513,7 +569,7 @@ def run_worker(cell, predict, stop):
                         cell.idle("等待新的相机画面")
                     config_revision = cell.revision
                     landscape = cell.config.get("landscape_intrinsics")
-                    intr_key = ("landscape_intrinsics" if landscape and landscape["capture_profile"] == frame.profile
+                    intr_key = ("landscape_intrinsics" if landscape and same_capture(landscape["capture_profile"], frame.profile)
                                 else "intrinsics")
                     intr = cell.config.get(intr_key)
                     view = cell.view
@@ -576,10 +632,32 @@ def run_worker(cell, predict, stop):
                     if (current_profile and intr and intr.get("capture_profile")
                             and "screen_angle" not in intr["capture_profile"]):
                         current_profile = {k: v for k, v in current_profile.items() if k != "screen_angle"}
-                    if intr and "capture_profile" in intr and intr["capture_profile"] != current_profile:
-                        raise ValueError(
-                            "相机、倍率或采集方式与标定不匹配。请切回原设置或为当前画面重新标定。"
+                    if intr and "capture_profile" in intr and not same_capture(intr["capture_profile"], current_profile):
+                        saved, now_ = intr["capture_profile"] or {}, current_profile or {}
+                        names = {"screen_angle": "屏幕方向", "zoom": "倍率", "camera_key": "镜头",
+                                 "lens_key": "镜头型号",
+                                 "video_size": "画面尺寸", "native_size": "原始尺寸", "facing": "前/后摄",
+                                 "resize_mode": "缩放方式", "source": "来源"}
+                        diff = "；".join(
+                            f"{names.get(key, key)}：标定时 {saved.get(key)}，现在 {now_.get(key)}"
+                            for key in sorted(set(saved) | set(now_))
+                            if saved.get(key) != now_.get(key) and key not in ("camera_key", "lens_key")
                         )
+                        if (saved.get("camera_key") != now_.get("camera_key")
+                                and not (saved.get("lens_key") and saved.get("lens_key") == now_.get("lens_key"))):
+                            lens = ("镜头标识不同：换了镜头，或电脑换了 IP 后手机首次连接（旧标定还没记下镜头型号）"
+                                    if not saved.get("lens_key") else "镜头型号不同：换了镜头或换了手机")
+                            diff = "；".join(filter(None, [diff, lens]))
+                        raise ValueError(
+                            "相机、倍率或采集方式与标定不匹配（" + (diff or "采集设置不同")
+                            + "）。请切回原设置或为当前画面重新标定。"
+                        )
+                    saved_profile = (intr or {}).get("capture_profile") or {}
+                    if (current_profile and current_profile.get("lens_key") and not saved_profile.get("lens_key")
+                            and saved_profile.get("camera_key") == current_profile.get("camera_key")):
+                        # Same lens by the old key: remember its address-independent key for the next new IP.
+                        intr = dict(intr, capture_profile=dict(saved_profile, lens_key=current_profile["lens_key"]))
+                        cell.save(intr_key, intr)
                     k, dist = camera_matrix((source_h, source_w), intr)
                     k_source = k  # the full resolution: the base marker is located in the undecimated frame
                     if reduced:
@@ -593,15 +671,7 @@ def run_worker(cell, predict, stop):
                     if calibrated and intr.get("capture_profile") is None:
                         calibration_note = "使用实测内参 · 需核对镜头与采集设置"
                     active = fast_observer if pipeline == "fast" else observer
-                    visible, partial, stage = active.observe(
-                        image,
-                        predict,
-                        k,
-                        dist,
-                        frame.stamp,
-                        reference=mode == "workcell",
-                        **({"source_jpeg": frame.jpeg} if pipeline == "precision" else {}),
-                    )
+                    # The base marker is located first: its table plane constrains the resting cubes below.
                     if marker is not None:
                         if intr is None:
                             raise ValueError("底座码定位需要实测相机内参，请先完成棋盘标定。")
@@ -612,11 +682,36 @@ def run_worker(cell, predict, stop):
                             k_source,
                             dist,
                         )
+                    if hasattr(active, "table_plane"):
+                        located = base_info is not None and base_info.get("camera_from_base") is not None
+                        active.table_plane = (
+                            plane_from_base(base_info["camera_from_base"])
+                            if located and TABLE_PLANE else None
+                        )
+                    visible, partial, stage = active.observe(
+                        image,
+                        predict,
+                        k,
+                        dist,
+                        frame.stamp,
+                        reference=mode == "workcell",
+                        **({"source_jpeg": frame.jpeg} if pipeline == "precision" else {}),
+                    )
                     # The API rescales boxes and adds track data. Keep these
                     # changes out of the observer's inference-space history.
                     estimates = [dict(item) for item in active.estimates]
                     if rigid_mode:
                         pose_tracks = [dict(item) for item in active.pose_tracks]
+                        if CUBE_MEMORY and mode == "base" and base_info is not None                                 and base_info.get("camera_from_base") is not None                                 and (base_info.get("locked") or base_info.get("lock_progress") is None):
+                            # base-frame memory only from a settled base pose: a provisional one would
+                            # store the cubes in the wrong place
+                            if cell.cube_memory is None:
+                                cell.cube_memory = CubeMemory(_arm_model())
+                            pose_tracks = cell.cube_memory.update(
+                                pose_tracks, estimates, image, k, dist, base_info["camera_from_base"], arm_q,
+                                frame.stamp)
+                        elif cell.cube_memory is not None and mode != "base":
+                            cell.cube_memory.reset()
                     partial = [dict(item) for item in partial]
                     red_count = sum(n == "red" for n, _, _, _ in visible)
                     detections = visible
@@ -650,6 +745,10 @@ def run_worker(cell, predict, stop):
                 if base_info is not None:
                     code = ("底座码保持上次位置" if base_info["held"] else "等待看到底座上的码") \
                         if not base_info["seen"] else "底座码已定位"
+                    if base_info.get("locked"):
+                        code = "底座码已锁定（只定位一次，遮挡不影响）"
+                    elif base_info["seen"] and base_info.get("lock_progress") is not None:
+                        code += f" · 锁定中 {round(100 * base_info['lock_progress'])}%（请保持手机不动）"
                     message = f"{code} · {message or '跟踪中'}"
                 ms = 1000 * (time.perf_counter() - t)
                 times.append(ms)
@@ -693,6 +792,7 @@ def run_worker(cell, predict, stop):
                     "stage": stage,
                     "base_marker": base_info,
                     "arm": arm,
+                    "memory": cell.cube_memory.debug if cell.cube_memory is not None else None,
                 }
                 annotate(image, visible, partial, reference=mode == "workcell")
                 display_poses = pose_tracks if rigid_mode else estimates
@@ -706,7 +806,7 @@ def run_worker(cell, predict, stop):
                     source = estimate.get("source", "observed")
                     color = (235, 140, 220) if source == "observed" else (50, 186, 255)
                     for a, b in EDGES:
-                        if source in ("predicted", "held"):
+                        if source not in ("observed", "depth_hold", "refound"):  # held, predicted, remembered
                             midpoint = (p[a] + p[b]) // 2
                             cv2.line(image, tuple(p[a]), tuple(midpoint), color, 1, cv2.LINE_AA)
                         else:
@@ -821,6 +921,8 @@ def run_worker(cell, predict, stop):
                         lead_camera_xyz=item.get("lead_xyz"),
                         lead_ms=item.get("lead_ms"),
                     )
+                if RECORD_DIR is not None:
+                    _record_frame(frame, source_w, source_h, reduced, k, dist, estimates, pose_tracks, stage)
                 snap["processing_ms"] = round(1000 * (time.perf_counter() - processing_start), 1)
                 snap["result_age_ms"] = round(1000 * (time.perf_counter() - frame.stamp), 1)
                 processing.append(snap["processing_ms"])

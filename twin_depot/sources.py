@@ -198,6 +198,32 @@ class RealTeleopSource(JointSource):
             if dev is not None and dev.is_connected:
                 dev.disconnect()
 
+    def _read_leader(self) -> tuple[dict | None, bool]:
+        """Leader reading. A dropped serial link (timeout / access denied) reopens the port and
+        retries until it answers again; the follower just holds its last goal meanwhile.
+        Returns (action, recovered) - action is None only when the source is being stopped."""
+        failures = 0
+        while not self._stop.is_set():
+            try:
+                action = self.leader.get_action()
+            except Exception as e:  # noqa: BLE001 - any bus failure: reopen and retry
+                failures += 1
+                self.error = f"主臂通信中断，正在重连（第 {failures} 次）: {type(e).__name__}"
+                log.warning("leader read failed (%d): %s", failures, e)
+                bus = self.leader.bus
+                with contextlib.suppress(Exception):
+                    bus.disconnect(disable_torque=False)
+                bus._bus = None  # the old handle is dead even if closing it failed
+                self._stop.wait(min(1.0, 0.2 * failures))
+                with contextlib.suppress(Exception):
+                    bus.connect(handshake=False)
+                continue
+            if failures:
+                log.warning("leader link restored after %d attempt(s)", failures)
+                self.error = None
+            return action, failures > 0
+        return None, False
+
     def _run(self) -> None:
         period = 1.0 / self.fps
         start_obs = self.follower.get_observation()
@@ -205,7 +231,13 @@ class RealTeleopSource(JointSource):
         t_start = time.perf_counter()
         while not self._stop.is_set():
             t0 = time.perf_counter()
-            action = self.leader.get_action()
+            action, recovered = self._read_leader()
+            if action is None:
+                break
+            if recovered:  # the leader may have moved while the link was down: glide again
+                start_obs = self.follower.get_observation()
+                start = {k: v for k, v in start_obs.items() if k.endswith(".pos")}
+                t_start = t0 = time.perf_counter()
             # Soft start: glide from where the follower is to where the leader is, instead of jumping.
             s = min(1.0, (t0 - t_start) / self.soft_start_s) if self.soft_start_s > 0 else 1.0
             s = s * s * (3 - 2 * s)

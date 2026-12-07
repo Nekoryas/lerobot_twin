@@ -12,6 +12,7 @@ from .cube_image_edges import corner_junctions, face_quads, image_segments, junc
 from .cube_outline_search import search_outline
 from .cube_pose import FACE, HALF, _color_outline, _overlap
 from .cuboid_pnp import CENTRED, SYMMETRIES, TEMPLATES
+from . import table_plane
 
 COLORS = ("red", "green", "blue", "yellow")
 INPUT = 384
@@ -312,6 +313,7 @@ class TrialObserver:
         self.weights = weights
         self.binding = None
         self.graph_thread = None
+        self.table_plane = None  # (normal, offset) of resting cube centres, set per frame
         self.forward_lock = threading.Lock()
         self.net = None
         self.device = "CPU · OpenCV"
@@ -537,8 +539,12 @@ class TrialObserver:
             )
         if self.verify_pose:
             self.estimates = self.verify(self.estimates, at)
+            # Cubes resting on a known table: silhouette + plane instead of the guessed-corner PnP.
+            table_plane.apply(self.estimates, image, k, dist, self.table_plane)
             self.pose_tracks = self.pose_tracker.update(self.estimates, at, k, dist, image)
             self.boxes = self.estimates.copy()
+            if any(e.get("table_fit") for e in self.estimates):
+                return [], partial, "YOLO 检测 · 桌面平面约束（轮廓拟合）· 时序核验"
             return [], partial, "YOLO 八角点 · PnP · 颜色与时序核验"
         return [], partial, "全图角点 + PnP" if rows.shape[1] > 8 else "全图检测框"
 
