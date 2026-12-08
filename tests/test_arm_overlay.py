@@ -85,16 +85,19 @@ def test_a_held_cube_rides_with_the_closed_gripper_out_of_view_until_it_opens():
         carried.update(tracks, camera_from_base, q, k, None)
         assert len(tracks) == 1 and tracks[0]["source"] == "observed"  # seen in the jaws: nothing added
     seen = tracks[0]
+    other = dict(_track_at(camera_from_base, centre + [150, 0, 0]), color="red", track_id=8)
+    other_pose = other["camera_pose"]
 
     moved = np.radians([40, 30, 20, -40, 30, 11])  # carried on, out of the camera's view
-    tracks = [dict(seen, source="held", held_in_gripper=False)]  # the fading last sighting, left behind
+    tracks = [dict(seen, source="held", held_in_gripper=False), other]  # the fading last sighting, left behind
     carried.update(tracks, camera_from_base, moved, k, None)
-    (track,) = tracks
+    assert tracks[0] is other and other["camera_pose"] == other_pose
+    track = tracks[1]
     assert track["source"] == "gripper" and track["track_id"] == 7
     base = np.linalg.inv(camera_from_base) @ np.array(track["camera_pose"])
     assert np.linalg.norm(base[:3, 3] - grip_frame(moved)[0]) < 1  # still in the jaws
 
-    near = dict(_track_at(camera_from_base, grip_frame(moved)[0] + [0, 30, 50]), color="red")  # a loose glimpse
+    near = dict(_track_at(camera_from_base, grip_frame(moved)[0] + [0, 30, 50]), color="red", track_id=7)  # a loose glimpse
     tracks = [near]
     carried.update(tracks, camera_from_base, moved, k, None)
     assert near["held_in_gripper"]  # drawn in the jaws, and the cube is still carried
@@ -103,7 +106,7 @@ def test_a_held_cube_rides_with_the_closed_gripper_out_of_view_until_it_opens():
     tracks = []
     carried.update(tracks, camera_from_base, moved, k, None)
     assert tracks[0]["source"] == "gripper"
-    put_down = dict(_track_at(camera_from_base, grip_frame(moved)[0] + [150, 0, 0]), color="red")
+    put_down = dict(_track_at(camera_from_base, grip_frame(moved)[0] + [150, 0, 0]), color="red", track_id=7)
     carried.update([put_down], camera_from_base, moved, k, None)  # seen well away from the jaws: let go
     tracks = []
     carried.update(tracks, camera_from_base, moved, k, None)

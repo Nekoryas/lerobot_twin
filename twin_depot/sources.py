@@ -213,10 +213,10 @@ class RealTeleopSource(JointSource):
                 bus = self.leader.bus
                 with contextlib.suppress(Exception):
                     bus.disconnect(disable_torque=False)
-                bus._bus = None  # the old handle is dead even if closing it failed
-                self._stop.wait(min(1.0, 0.2 * failures))
+                if self._stop.wait(min(1.0, 0.2 * failures)):
+                    break
                 with contextlib.suppress(Exception):
-                    bus.connect(handshake=False)
+                    bus.connect()
                 continue
             if failures:
                 log.warning("leader link restored after %d attempt(s)", failures)

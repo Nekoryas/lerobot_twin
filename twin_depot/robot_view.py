@@ -266,7 +266,7 @@ def gripping(q) -> bool:
     return q is not None and GRIPPER_EMPTY_DEG <= np.degrees(q[5]) <= GRIPPER_CLOSED_DEG
 
 
-def hold_in_gripper(tracks, camera_from_base, q, hold_mm) -> None:
+def hold_in_gripper(tracks, camera_from_base, q, hold_mm, track_id=None) -> None:
     """Move, in place, a cube the real gripper holds from where the camera sees it to the model's jaw centre."""
     if not hold_mm or not gripping(q):
         return
@@ -274,17 +274,29 @@ def hold_in_gripper(tracks, camera_from_base, q, hold_mm) -> None:
     seen_at = centre + rot @ np.asarray(hold_mm, float)
     camera_from_base = np.asarray(camera_from_base, float)
     base_from_camera = np.linalg.inv(camera_from_base)
-    for t in tracks:
-        pose = base_from_camera @ np.asarray(t["camera_pose"], float)
+    best = None
+    for track in tracks:
+        if track.get("source", "observed") != "observed" or (track_id is not None and track.get("track_id") != track_id):
+            continue
+        pose = base_from_camera @ np.asarray(track["camera_pose"], float)
         off = pose[:3, 3] - seen_at
         ray = pose[:3, 3] - base_from_camera[:3, 3]
-        ray /= np.linalg.norm(ray)
-        along = off @ ray  # single-image depth is the loose part of a cube's position
-        if np.linalg.norm(off - along * ray) > GRIP_SNAP_MM[0] or abs(along) > GRIP_SNAP_MM[1]:
+        norm = np.linalg.norm(ray)
+        if not norm:
             continue
+        ray /= norm
+        along = off @ ray
+        across = np.linalg.norm(off - along * ray)
+        if across > GRIP_SNAP_MM[0] or abs(along) > GRIP_SNAP_MM[1]:
+            continue
+        score = np.hypot(across / GRIP_SNAP_MM[0], along / GRIP_SNAP_MM[1])
+        if best is None or score < best[0]:
+            best = score, track, pose
+    if best is not None:
+        _, track, pose = best
         pose[:3, 3] += centre - seen_at
         moved = camera_from_base @ pose
-        t.update(camera_pose=moved.tolist(), camera_xyz=moved[:3, 3].tolist(), held_in_gripper=True)
+        track.update(camera_pose=moved.tolist(), camera_xyz=moved[:3, 3].tolist(), held_in_gripper=True)
 
 
 class CarriedCube:
@@ -296,6 +308,11 @@ class CarriedCube:
         self.peak = None      # widest jaw angle since the jaws were last opened (None: not opened since shut)
         self.grasp = False    # the jaws closed on something since
         self.grip_deg = None  # the jaw angle on the cube while grasping
+
+    def confirmed_track(self):
+        if self.held is not None and self.held[3] >= CARRY_MIN_SIGHTINGS:
+            return self.held[1]
+        return None
 
     def grasping(self, q) -> bool:
         """The jaws opened and then closed on something. The angle alone cannot tell: a parked gripper reads
@@ -329,7 +346,7 @@ class CarriedCube:
         if held:
             t = held[0]
             grip_from_cube = np.linalg.inv(camera_from_base @ base_from_grip) @ np.asarray(t["camera_pose"], float)
-            sightings = self.held[3] if self.held is not None and self.held[0] == t["color"] else 0
+            sightings = self.held[3] if self.held is not None and self.held[1] == t["track_id"] else 0
             self.held = (t["color"], t["track_id"], grip_from_cube, sightings + (t["source"] == "observed"))
             return
         if self.held is None or self.held[3] < CARRY_MIN_SIGHTINGS:
@@ -339,7 +356,7 @@ class CarriedCube:
         pixels = cv2.projectPoints(CENTRED, cv2.Rodrigues(pose[:3, :3])[0], pose[:3, 3], k, dist)[0].reshape(8, 2)
         carried = {"camera_xyz": pose[:3, 3].tolist(), "camera_pose": pose.tolist(), "pixels": pixels.tolist(),
                    "held_in_gripper": True}
-        seen = [t for t in tracks if t["color"] == color and t["source"] == "observed"]
+        seen = [t for t in tracks if t["track_id"] == ident and t["source"] == "observed"]
         if seen:
             # The bearing is reliable, the range is not: only a sighting well off the jaws' line of sight means
             # the cube was let go. A sighting near them (half the cube at the frame's edge, a loose range) is
@@ -352,7 +369,7 @@ class CarriedCube:
             for t in seen:
                 t.update(carried)
             return
-        tracks[:] = [t for t in tracks if t["color"] != color]  # its fading last sighting
+        tracks[:] = [t for t in tracks if t["track_id"] != ident]  # its fading last sighting
         tracks.append(dict(carried, track_id=ident, color=color, source="gripper", measurement_index=None,
                            missing_ms=0, depth_age_ms=0))
 
@@ -731,6 +748,7 @@ def run_worker(cell, predict, stop):
                 if revision != config_revision:
                     tracker = Tracker()
                     estimate_tracker = Tracker()
+                    carried = CarriedCube()
                     if pipeline == "fast" and cell.fast_observer is None and cell.inference_device:
                         cell.fast_observer = load_trial("pose", cell.inference_device)
                     fast_observer = cell.fast_observer or FastObserver(completion)
@@ -1014,13 +1032,15 @@ def run_worker(cell, predict, stop):
                     else [{"color": r["color"], "xyz": r["camera_xyz"], "estimate": r} for r in estimates]
                 )
                 tracked, estimated_history = estimate_tracker.update(inferred, frame.stamp)
+                if not (mode == "base" and base_locked and arm_q is not None):
+                    carried = CarriedCube()
                 arm_skeleton = None
                 # With the base marker the scene is worth drawing as soon as the base is known, cubes or not.
                 if cam is not None and (fused or display_poses or mode == "base"):
                     if mode == "base" and base_locked and arm_q is not None:
                         if carried.grasping(arm_q):  # opened, then closed on something
                             hold_in_gripper(display_poses, base_info["camera_from_base"], arm_q,
-                                            cell.config.get("grip_hold_mm"))
+                                            cell.config.get("grip_hold_mm"), carried.confirmed_track())
                         if rigid_mode:
                             carried.update(display_poses, base_info["camera_from_base"], arm_q, k, dist)
                     inferred_poses = [(r["color"], cam @ np.array(r["camera_pose"])) for r in display_poses]
