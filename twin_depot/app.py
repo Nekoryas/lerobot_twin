@@ -372,7 +372,8 @@ class Session:
                 g.tele.source = src.name
             if sample is not None and g.phase != "lobby":
                 g.set_target(sample.q)
-                self.joint_beacon.publish(sample.q, src.name)
+                if not src.error and sample.stamp != self._last_sample_stamp:
+                    self.joint_beacon.publish(sample.q, src.name)
             if sample is not None and self.recorder and sample.stamp != self._last_sample_stamp:
                 self.recorder.write(sample)
             self._last_sample_stamp = sample.stamp if sample else None

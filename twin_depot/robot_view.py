@@ -1032,12 +1032,14 @@ def run_worker(cell, predict, stop):
                     else [{"color": r["color"], "xyz": r["camera_xyz"], "estimate": r} for r in estimates]
                 )
                 tracked, estimated_history = estimate_tracker.update(inferred, frame.stamp)
-                if not (mode == "base" and base_locked and arm_q is not None):
+                track_gripper = (mode == "base" and base_locked and arm_q is not None
+                                 and base_info.get("lock_progress") is None)
+                if not track_gripper:
                     carried = CarriedCube()
                 arm_skeleton = None
                 # With the base marker the scene is worth drawing as soon as the base is known, cubes or not.
                 if cam is not None and (fused or display_poses or mode == "base"):
-                    if mode == "base" and base_locked and arm_q is not None:
+                    if track_gripper:
                         if carried.grasping(arm_q):  # opened, then closed on something
                             hold_in_gripper(display_poses, base_info["camera_from_base"], arm_q,
                                             cell.config.get("grip_hold_mm"), carried.confirmed_track())
