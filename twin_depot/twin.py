@@ -1,9 +1,13 @@
 """Mapping between LeRobot SO-101 motor readings and the MuJoCo twin's joint angles.
 
-LeRobot's "new calibration" puts each joint's zero at the middle of its recorded range, which is
-exactly the zero of ``so101_new_calib.xml``. So for the five arm joints:
+The zero of ``so101_new_calib.xml`` is the "middle pose" the arm is held in during LeRobot's calibration:
+there the homing offset makes every motor read half a turn (2047). LeRobot's own degree readings count from
+the middle of the *recorded range* instead, which is off by however unevenly the range was swept around that
+pose (8.7 deg on one real elbow, enough to put the twin's gripper 2 cm short). So for the five arm joints:
 
-    twin_rad = deg2rad(degrees_from_mid_range) * sign + offset
+    twin_rad = deg2rad(degrees_from_middle_pose) * sign + offset
+
+``TWIN_JOINT_ZERO=range`` restores the count from the middle of the range.
 
 regardless of whether the arm runs with ``use_degrees=True`` (DEGREES) or the default
 ``RANGE_M100_100`` normalisation - we undo the normalisation with the arm's calibration file.
@@ -13,6 +17,7 @@ The gripper is ``RANGE_0_100`` (0 = closed, 100 = open) and is mapped linearly o
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -20,6 +25,8 @@ import numpy as np
 from . import layout
 
 STS3215_MAX_RES = 4095  # resolution - 1, as used by LeRobot's normalisation
+HALF_TURN = STS3215_MAX_RES // 2  # what LeRobot's homing makes a motor read in the calibration's middle pose
+ZERO_AT_MIDDLE_POSE = os.environ.get("TWIN_JOINT_ZERO", "pose") != "range"
 
 
 @dataclass
@@ -108,6 +115,9 @@ def bus_reading_to_twin_inputs(device, reading: dict[str, float]) -> tuple[dict[
         arm[name] = lerobot_to_degrees(
             reading[f"{name}.pos"], mode, cal.range_min, cal.range_max, cal.drive_mode
         )
+        if ZERO_AT_MIDDLE_POSE:  # LeRobot degrees also count from the middle of the range
+            # count from the middle pose (HALF_TURN), not from the middle of the range
+            arm[name] += ((cal.range_min + cal.range_max) / 2 - HALF_TURN) * 360 / STS3215_MAX_RES
     cal = device.calibration["gripper"]
     mode = device.bus.motors["gripper"].norm_mode.value
     pct = gripper_percent(reading["gripper.pos"], mode, cal.range_min, cal.range_max, cal.drive_mode)

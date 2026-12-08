@@ -283,7 +283,7 @@
           if (/^[a-f0-9]{32}$/.test(existing || '')) salt = existing;
           else localStorage.setItem('workcellCameraSalt', salt);
         } catch { /* Storage-restricted tabs can still calibrate for this session. */ }
-        let previousIdentity, cameraKey;
+        let previousIdentity, cameraKey, lensKey;
         return async () => {
           const settings = track.getSettings?.() || {};
           // Device IDs and camera labels may identify hardware. Keep them in this browser.
@@ -296,10 +296,20 @@
               // Without a physical track ID, the next capture might be a different camera.
               cameraKey = hex(crypto.getRandomValues(new Uint8Array(16)));
             }
+            // The device ID and the salt above belong to this page's address, so a new Wi-Fi IP gives the same
+            // lens a new camera_key. The lens name, facing and phone screen do not change with the address.
+            lensKey = null;
+            if (track.label && crypto.subtle) {
+              const screenSize = [screen.width, screen.height].sort((a, b) => a - b).join('x');
+              const lens = ['twin-lens-v1', track.label, settings.facingMode || '', screenSize,
+                            window.devicePixelRatio || 1].join('|');
+              lensKey = hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(lens))).slice(0, 32);
+            }
             previousIdentity = identity;
           }
           return {
             camera_key: cameraKey,
+            lens_key: lensKey,
             native_size: [settings.width || video.videoWidth, settings.height || video.videoHeight],
             video_size: [video.videoWidth, video.videoHeight],
             screen_angle: !local && video.videoWidth > video.videoHeight

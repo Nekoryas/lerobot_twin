@@ -1,0 +1,35 @@
+{
+  "dictionary": "5X5_50",
+  "markers": [
+    {
+      "id": 1,
+      "side_mm": 22.0,
+      "center_mm": [
+        1.5,
+        0.0,
+        70.5
+      ],
+      "heading_deg": 0.0
+    },
+    {
+      "id": 2,
+      "side_mm": 22.0,
+      "center_mm": [
+        34.5,
+        35.0,
+        15.5
+      ],
+      "heading_deg": 0.0
+    },
+    {
+      "id": 3,
+      "side_mm": 22.0,
+      "center_mm": [
+        34.5,
+        -35.0,
+        15.5
+      ],
+      "heading_deg": 0.0
+    }
+  ]
+}

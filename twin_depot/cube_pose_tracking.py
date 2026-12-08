@@ -10,6 +10,9 @@ EDGE = 2 * HALF
 PREDICT_S = 0.12
 HOLD_S = 0.35
 DEPTH_HOLD_S = 0.60
+YAW_GAIN = 0.3       # share of a resting cube's new yaw taken per frame (the rest is the previous yaw)
+YAW_SNAP_DEG = 8.0   # a yaw change this large is a real turn (or a flip to another interpretation)
+YAW_CONFIRM = 5      # frames in a row a large yaw change must persist before it is shown
 
 
 class Motion:
@@ -50,6 +53,7 @@ class CubeTrack:
         self.rotation = np.asarray(observation["camera_pose"])[:3, :3]
         self.good_depths = 1
         self.reacquire = None
+        self.turn = None  # (rotation, frames) of a large yaw change waiting for confirmation
 
     def hand_in_missing_outline(self, observation, image, k, dist):
         """Look for fingers in the part of a full-size silhouette the new proposal lost."""
@@ -77,7 +81,67 @@ class CubeTrack:
         sat = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 1]
         return np.count_nonzero((margin != 0) & (skin != 0) & (sat < 190)) > 0.45 * missing
 
+    @staticmethod
+    def _turn(rotation, reference):
+        """Turn about ``rotation``'s third axis (the table normal) that brings it to ``reference``'s yaw, folded
+        into the cube's 90-degree symmetry; None when ``reference`` does not rest on that plane."""
+        n = rotation[:, 2]
+        alignment = np.abs(reference.T @ n)
+        if alignment.max() < 0.995:
+            return None
+        j = int(np.argmax(alignment))
+        ref = reference[:, (j + 1) % 3]
+        ref = ref - (ref @ n) * n
+        e1 = rotation[:, 0]
+        turn = np.arctan2(n @ np.cross(e1, ref), e1 @ ref)
+        return (turn + np.pi / 4) % (np.pi / 2) - np.pi / 4
+
+    def smoothed_rotation(self, rotation, fitted=True):
+        """A cube resting on the table only turns about the table normal: blend that yaw (modulo the cube's
+        90-degree symmetry) with the previous one, so a degree of silhouette noise does not make it wobble.
+
+        A large change is shown only once it persists for ``YAW_CONFIRM`` frames: at some places the fit flips
+        between two yaws 20 degrees apart, while a cube turned by hand stays turned. Without a silhouette fit
+        (``fitted`` False, occluded) the corners' yaw is not trusted at all and the shown yaw is kept."""
+        turn = self._turn(rotation, self.rotation)
+        if turn is None:  # the previous orientation was not resting on this plane
+            self.turn = None
+            return rotation
+        n = rotation[:, 2]
+        if not fitted:
+            return cv2.Rodrigues(n * turn)[0] @ rotation
+        if abs(turn) <= np.radians(YAW_SNAP_DEG):
+            self.turn = None
+            return cv2.Rodrigues(n * (1 - YAW_GAIN) * turn)[0] @ rotation
+        pending = self.turn and self._turn(rotation, self.turn[0])
+        frames = self.turn[1] + 1 if pending is not None and abs(pending) <= np.radians(YAW_SNAP_DEG) else 1
+        if frames >= YAW_CONFIRM:
+            self.turn = None
+            return rotation
+        self.turn = (rotation, frames)
+        return cv2.Rodrigues(n * turn)[0] @ rotation
+
+    def correct_on_plane(self, observation, at):
+        """A cube fitted to the table plane (``table_fit``): its range comes from the plane, not from guessed
+        corners, so it is trusted every frame and a real move is taken at once."""
+        x, y, z = observation["camera_xyz"]
+        if self.depth.at != at:
+            if abs(z - self.depth.point) > max(15.0, 0.12 * self.depth.point):
+                self.depth = Motion(z, at, 2.0, 170)
+            else:
+                self.depth.update(z, at, max(1.5, 0.004 * z))
+        rotation = np.asarray(observation["camera_pose"])[:3, :3]
+        self.rotation = self.smoothed_rotation(rotation, observation["table_fit"] is True)
+        self.good_depths += 1
+        self.reacquire = None
+        # the silhouette fit pins the centre; the bearing fallback (occluded silhouette) only its direction
+        fraction = 0.03 if observation["table_fit"] is True else 0.10
+        self.bearing.update(1000 * np.array([x, y]) / z, at, fraction * EDGE * 1000 / z)
+        return "observed"
+
     def correct(self, observation, at, k, dist, image):
+        if observation.get("table_fit") in (True, "bearing"):
+            return self.correct_on_plane(observation, at)
         x, y, z = observation["camera_xyz"]
         depth = float(self.depth.point)
         ray = 1000 * np.array([x, y]) / z
@@ -87,7 +151,14 @@ class CubeTrack:
         # A shrunken set of corners can have a low reprojection error.
         jump = abs(z - depth) > max(15.0, 0.12 * depth)
         reliable = clear and not jump
-        if clear and jump:
+        whole = observation["confidence"] >= 0.60 and observation["color_support"] >= 0.55
+        if jump and whole and at - self.depth.at > DEPTH_HOLD_S:
+            # The held depth has expired, so the cube is no longer shown at all: a confident, fully coloured
+            # detection (a cube carried by hand, whose range keeps changing) is better shown at its own range.
+            self.depth = Motion(z, at, 5.0, 170)
+            self.reacquire = None
+            reliable = True
+        elif clear and jump:
             if (
                 self.reacquire is None
                 or at - self.reacquire[2] > 0.09
@@ -196,7 +267,9 @@ class RigidCubeTracker:
     def compensate(self, poses, result_at):
         by_id = {t.ident: t for t in self.tracks}
         for p in poses:
-            t = by_id[p["track_id"]]
+            t = by_id.get(p["track_id"])
+            if t is None:  # not one of this tracker's (a cube carried in the gripper out of view)
+                continue
             age = result_at - t.bearing.at
             if p["source"] == "observed" and t.good_depths >= 3 and 0 <= age <= PREDICT_S:
                 z = float(t.depth.forecast(result_at))

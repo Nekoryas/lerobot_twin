@@ -1422,7 +1422,17 @@
         const m = s.base_marker || {};
         if (!m.configured) return '尚未填写底座码的边长、位置和朝向';
         if (s.fresh === false) return '底座码参数已保存';
+        const chips = (m.markers || []).length > 1 ? ' · ' + m.markers.map((x) =>
+          'ID ' + x.id + (x.ready ? ' ✓' : x.seen ? ' ' + x.frames + '/10' : ' 未见')).join('  ') : '';
+        const hint = m.hint ? ' · ' + m.hint : '';
+        if (m.locked)
+          return '底座码已锁定（只定位一次，遮挡不影响）' + (m.lock_error_px != null ? ' · 误差 ' + m.lock_error_px + ' px' : '')
+            + chips + hint + ' · 每次重连相机会重新锁定';
+        if (m.seen && m.lock_progress != null)
+          return '底座码锁定中 ' + Math.round(100 * m.lock_progress) + '% · 请保持手机不动' + chips + hint;
         if (m.seen) return '底座码已定位 · 重投影误差 ' + Number(m.error_px).toFixed(2) + ' px';
+        if (m.lock_progress != null)
+          return '底座码还没锁定（' + Math.round(100 * m.lock_progress) + '%），方块暂不进入三维场景：把机械臂移开，让底座上的码露出来' + chips + hint;
         return m.held ? '底座码被遮挡，沿用上次位置'
           : '等待看到底座上的码 · 确认码在画面里、平放朝上，种类、ID、边长与实物一致';
       }

@@ -88,16 +88,21 @@ def test_the_marker_registers_the_robot_base(station):
     picture = jpeg(frame(TRUTH))
     station.upload(pin, session, picture)
     state = station.wait_state(lambda s: (s.get("base_marker") or {}).get("seen"), timeout=40)
-    for _ in range(12):  # let the pose settle and the scene render
+    until = time.monotonic() + 30  # keep sending until the base locks (a few frames) and the scene renders
+    while time.monotonic() < until:
         station.upload(pin, session, picture)
-    state = station.wait_state(lambda s: bool(s.get("sim")) and (s.get("base_marker") or {}).get("seen"), timeout=20)
+        state = station.call("/state")
+        if state.get("sim") and (state.get("base_marker") or {}).get("seen") and state["base_marker"].get("locked"):
+            break
+        time.sleep(0.1)
+    assert state["base_marker"]["locked"], state.get("status")
 
     assert state["frame_mode"] == "base" and state["pipeline"] == "fast"
     assert state["registered"] and state["base_configured"]
     marker = state["base_marker"]
     assert marker["configured"] and marker["params"] == PARAMS and marker["seen"] and not marker["held"]
     assert marker["error_px"] < 0.5 and len(marker["corners"]) == 4
-    assert state["status"].startswith("底座码已定位")
+    assert state["status"].startswith("底座码已锁定")
     assert state["device"] and state["model_name"]
 
     # What the scene needs: base_from_camera. Its translation is where the camera stands in the robot base frame.
@@ -162,7 +167,8 @@ def test_a_hidden_marker_keeps_the_registration_and_it_recovers(station):
             break
     assert hidden, f"the blank frame was never processed; last status was {state.get('status')!r}"
     assert state["base_marker"]["held"] and state["registered"] and state["camera_pose"]
-    assert state["status"].startswith("底座码保持上次位置")
+    # hidden after one frame: not locked yet, so the status says so and tells how to get the lock
+    assert state["status"].startswith("底座码还没锁定") and "露出来" in state["status"]
     station.upload(pin, session, picture)
     state = station.wait_state(lambda s: (s.get("base_marker") or {}).get("seen"), timeout=20)
     assert state["registered"] and not state["base_marker"]["held"]
@@ -295,3 +301,29 @@ def test_the_arm_model_follows_the_joints_a_shift_publishes(station, joint_port)
         assert settled, f"the model did not return to its zero pose: it still differs by {differs(state['sim']):.2f}"
     finally:
         shift.close()
+
+
+def test_a_new_camera_connection_locks_afresh(station):
+    """The lock lasts one camera connection: reconnecting means the phone was placed again."""
+    pin = station.camera()
+    session = station.start(pin)
+    picture = jpeg(frame(TRUTH))
+    until = time.monotonic() + 30
+    while time.monotonic() < until:
+        station.upload(pin, session, picture)
+        state = station.call("/state")
+        if (state.get("base_marker") or {}).get("locked"):
+            break
+        time.sleep(0.1)
+    assert state["base_marker"]["locked"]
+    again = station.start(pin)
+    blank = jpeg(np.full((720, 1280), 140, np.uint8))
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        station.upload(pin, again, blank)
+        state = station.call("/state")
+        if state.get("session") == again and state.get("fresh") and state.get("base_marker") is not None:
+            break
+        time.sleep(0.1)
+    assert state.get("session") == again and not state["base_marker"].get("locked")
+    assert station.call("/sim-state")["registered"] is False

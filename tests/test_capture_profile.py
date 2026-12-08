@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from twin_depot.vision import Instrument, capture_profile, handler
+from twin_depot.vision import Instrument, capture_profile, handler, same_capture
 from twin_depot.workcell_source import LatestFrames
 
 
@@ -40,7 +40,7 @@ def test_route_and_optics_distinguish_identical_output_dimensions():
 
 @pytest.mark.parametrize("bad", [
     {"camera_key":"raw-device-id"}, {"native_size":[True,720]}, {"video_size":[1280,0]},
-    {"zoom":float("nan")}, {"zoom":True}, {"resize_mode":"unknown"}, {"facing":[]}, {"version":2}
+    {"zoom":float("nan")}, {"zoom":True}, {"lens_key":"Back Camera"}, {"resize_mode":"unknown"}, {"facing":[]}, {"version":2}
 ])
 def test_invalid_metadata_rejected(bad):
     with pytest.raises(ValueError):
@@ -83,3 +83,16 @@ def test_http_source_uses_receiving_route_and_preserves_old_clients(mode, endpoi
         finally:
             server.shutdown()
             thread.join(2)
+
+
+def test_a_new_page_address_keeps_the_lens_when_its_lens_key_matches():
+    """A new Wi-Fi IP is a new page address: the browser gives the same lens a new camera_key, the lens_key stays."""
+    saved = capture_profile(dict(reported(), lens_key="ab" * 16), "phone")
+    new_ip = capture_profile(dict(reported(), camera_key="1c" * 16, lens_key="ab" * 16), "phone")
+    assert same_capture(saved, new_ip)
+    assert not same_capture(saved, dict(new_ip, lens_key="cd" * 16))          # another lens or phone
+    assert not same_capture(saved, dict(new_ip, zoom=2.0))                    # same lens, other zoom
+    legacy = capture_profile(reported(), "phone")                             # calibrated before lens_key existed
+    assert same_capture(legacy, saved)                                        # its camera_key still matches
+    assert not same_capture(legacy, new_ip)                                   # a new key alone proves nothing
+    assert same_capture(None, None) and not same_capture(saved, None)

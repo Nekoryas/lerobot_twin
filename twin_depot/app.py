@@ -98,8 +98,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--record", type=Path, help="record the twin's joint stream to this JSONL file")
     p.add_argument(
         "--offsets",
-        default=None,
-        help='per-joint calibration trim in degrees, e.g. "shoulder_lift=3,elbow_flex=-2"',
+        default=cfg["joint_offsets"] or None,
+        help='per-joint calibration trim in degrees, e.g. "shoulder_lift=3,elbow_flex=-2" '
+        "(default: joint_offsets in config.ini)",
     )
     p.add_argument("--difficulty", choices=list(layout.DIFFICULTY), default="normal")
     p.add_argument("--shift", type=float, default=150.0, help="shift length in seconds")
@@ -118,6 +119,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     p.add_argument("--no-assist", action="store_true", help="pure physics grasping (no magnet assist)")
     p.add_argument("--no-hints", action="store_true", help="no glowing target bins")
+    p.add_argument(
+        "--solid-props",
+        action="store_true",
+        help="the twin arm collides with the belt, bins and buttons too (default: it passes through them, "
+        "since the real workcell has none and the twin would get stuck where the real arm moves freely)",
+    )
     p.add_argument("--player", default=_default_player(cfg))
     p.add_argument("--seed", type=int, default=None)
     p.add_argument(
@@ -293,7 +300,8 @@ class Session:
             hall = "isaac" if available() and not IS_WSL else "builtin"
         self.hall = hall
         print(f"[twin] building scene ({hall} hall) ...", flush=True)
-        self.m, self.idx, xml_path = build_scene(verbose=True, shadows=args.shadows, hall=hall)
+        self.m, self.idx, xml_path = build_scene(verbose=True, shadows=args.shadows, hall=hall,
+                                                 solid_props=getattr(args, "solid_props", False))
         print(f"[twin] scene ready ({self.m.ngeom} geoms) -> {xml_path}", flush=True)
         self.d = mujoco.MjData(self.m)
         self.autopilot = Autopilot(self.idx, miss_rate=args.autopilot_miss, seed=args.seed)
@@ -360,9 +368,12 @@ class Session:
             g.tele.age_ms = (time.monotonic() - sample.stamp) * 1000 if sample else 1e9
             if src.error:
                 g.tele.source = f"{src.name} ERROR: {src.error[:40]}"
+            else:  # cleared after an automatic reconnect
+                g.tele.source = src.name
             if sample is not None and g.phase != "lobby":
                 g.set_target(sample.q)
-                self.joint_beacon.publish(sample.q, src.name)
+                if not src.error and sample.stamp != self._last_sample_stamp:
+                    self.joint_beacon.publish(sample.q, src.name)
             if sample is not None and self.recorder and sample.stamp != self._last_sample_stamp:
                 self.recorder.write(sample)
             self._last_sample_stamp = sample.stamp if sample else None
