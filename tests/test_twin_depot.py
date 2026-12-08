@@ -70,8 +70,10 @@ def test_bus_reading_uses_each_motors_calibration():
     dev = SimpleNamespace(calibration=cal, bus=SimpleNamespace(motors=motors))
     reading = {f"{n}.pos": 0.0 for n in layout.ARM_JOINTS} | {"shoulder_pan.pos": 100.0, "gripper.pos": 80.0}
     arm, pct = bus_reading_to_twin_inputs(dev, reading)
-    assert arm["elbow_flex"] == pytest.approx(0.0)  # middle of range -> URDF/MJCF zero
-    assert arm["shoulder_pan"] == pytest.approx(1000 * 360 / STS3215_MAX_RES)
+    # the MJCF zero is the calibration's middle pose (half a turn), not the middle of the range (2000 here)
+    middle = (2000 - 2047) * 360 / STS3215_MAX_RES
+    assert arm["elbow_flex"] == pytest.approx(middle)
+    assert arm["shoulder_pan"] == pytest.approx(1000 * 360 / STS3215_MAX_RES + middle)
     assert pct == 80.0
 
 

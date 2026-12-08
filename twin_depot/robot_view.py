@@ -33,6 +33,7 @@ from .cube_completion import EDGES, WEIGHTS as COMPLETION_WEIGHTS, Completion
 from .cube_observer import CubeObserver, FastObserver
 from .cube_pose import COLORS, HALF, camera_matrix
 from .cube_pose_tracking import DEPTH_HOLD_S, HOLD_S
+from .cuboid_pnp import CENTRED
 from .cube_trial_observer import load_trial
 from .joint_beacon import JOINTS, Listener
 from .screen_calibration import ScreenCalibration
@@ -42,26 +43,9 @@ from .workcell_registration import preview_registration
 from .workcell_source import LatestFrames
 from .workcell_tracking import Tracker
 from .table_plane import plane_from_base
-from .cube_memory import CubeMemory
 
 # Resting cubes take their pose from the table plane once the base marker is located (TWIN_TABLE_PLANE=0: off).
 TABLE_PLANE = os.environ.get("TWIN_TABLE_PLANE", "1") != "0"
-# Cubes on the table are remembered through occlusion by the arm or a hand (TWIN_CUBE_MEMORY=0: off).
-CUBE_MEMORY = os.environ.get("TWIN_CUBE_MEMORY", "1") != "0"
-_ARM = []
-
-
-def _arm_model():
-    """The SO-101 model for arm occlusion and grip tracking, loaded once; None if it cannot be loaded."""
-    if not _ARM:
-        try:
-            from .arm_silhouette import ArmModel
-
-            _ARM.append(ArmModel())
-        except Exception as exc:  # noqa: BLE001 - the memory still works without arm reasoning
-            print(f"[workcell] arm model unavailable, cube memory without arm occlusion: {exc}", flush=True)
-            _ARM.append(None)
-    return _ARM[0]
 # Opt-in diagnostics: TWIN_RECORD_DIR=<folder> saves every processed source JPEG with its
 # detections (frames.jsonl), so jitter can be replayed and inspected offline.
 RECORD_DIR = Path(os.environ["TWIN_RECORD_DIR"]) if os.environ.get("TWIN_RECORD_DIR") else None
@@ -207,6 +191,17 @@ class Scene:
         self.renderer.update_scene(self.d, camera=self.view)
         return jpeg_url(self.renderer.render()[:, :, ::-1])
 
+    ARM_CHAIN = ("base", "shoulder", "upper_arm", "lower_arm", "wrist", "gripper")
+
+    def arm_points(self):
+        """Joint origins of the arm model as posed by the last ``draw`` plus the gripper's grasp point
+        (``gripperframe``), base frame in mm; None without the arm model."""
+        if not self.qadr:
+            return None
+        chain = [self.d.xpos[self.m.body(name).id] for name in self.ARM_CHAIN]
+        chain.append(self.d.site_xpos[self.m.site("gripperframe").id])
+        return np.array(chain) * 1000
+
 
 def reconstruct(detections, base_from_reference):
     ref = next(pose for name, _, pose, _ in detections if name == "red")
@@ -217,6 +212,149 @@ def reconstruct(detections, base_from_reference):
     to_center = np.eye(4)
     to_center[2, 3] = -HALF
     return world_camera, [(name, world_camera @ pose @ to_center) for name, _, pose, _ in detections]
+
+
+# Second look at each cube in a crop of the full-resolution frame (YOLO-Pose pipeline); TWIN_LOOK_CLOSER=0: off.
+LOOK_CLOSER = os.environ.get("TWIN_LOOK_CLOSER", "1") != "0"
+
+# The twin arm's skeleton drawn over the camera preview (base marker mode, a shift publishing joint angles):
+# shows at a glance whether the joint angles and the base pose put the model where the real arm is.
+ARM_OVERLAY = os.environ.get("TWIN_ARM_OVERLAY", "1") != "0"
+
+
+def draw_arm(image, pixels):
+    """Skeleton in yellow, the grasp point (between the jaws) as a ring."""
+    pts = np.rint(np.asarray(pixels)).astype(int)
+    for a, b in zip(pts[:-1], pts[1:]):
+        cv2.line(image, tuple(a), tuple(b), (0, 220, 255), 2, cv2.LINE_AA)
+    for q in pts[:-1]:
+        cv2.circle(image, tuple(q), 3, (0, 220, 255), -1, cv2.LINE_AA)
+    cv2.circle(image, tuple(pts[-1]), 7, (255, 0, 255), 2, cv2.LINE_AA)
+
+
+# A cube held in the real gripper is seen at a fixed point of the model's gripper frame (``grip_hold_mm`` in the
+# workcell config, fitted from cubes held in many poses): the real jaws hold it further out than the model's jaw
+# centre. Such a cube is drawn at the jaw centre, so the twin visibly holds it. Only while the gripper is closed.
+GRIP_SNAP_MM = (45.0, 100.0)  # seen this close to the expected place (across, along the camera ray): held
+# (held cubes were seen 18-45 mm across and up to 90 mm along the ray from it: single-image depth is loose)
+CARRY_LOST_MM = 120.0  # a carried cube seen this far across the ray from the jaws: it is no longer carried
+# (the camera frames lag the joint angles: a cube carried at speed is seen 60-70 mm behind the model's jaws;
+# a cube put down is let go by opening the jaws, which ends the carry anyway)
+CARRY_MIN_SIGHTINGS = 5  # frames a cube must be seen in the closed jaws before it is carried unseen
+# (the parked gripper reads about 15 deg, "closed": a one-frame false detection near it must not ride along)
+GRIPPER_CLOSED_DEG = 25.0  # gripper joint below this: closed on something (a held 29 mm cube reads 8-20 deg)
+GRIPPER_EMPTY_DEG = 4.0    # ... but closed further than this: the jaws met, nothing between them
+GRIPPER_OPEN_DEG = 20.0    # opened past this to take a cube (parked: 9-15 deg; opened to grasp: 25-38 deg)
+GRIPPER_RELEASE_DEG = 4.0  # opened this much past where it closed on a cube: let go (a held cube blocks the jaws)
+_FK = []
+
+
+def grip_frame(q):
+    """The model's grasp point (``gripperframe``, base frame, mm) and its rotation for joint angles ``q`` (rad)."""
+    if not _FK:
+        m = mujoco.MjModel.from_xml_path(str(Path(__file__).resolve().parents[1] / "assets/so101/so101_new_calib.xml"))
+        joints = [m.joint(name).id for name in JOINTS]
+        _FK.append((m, mujoco.MjData(m), [m.jnt_qposadr[j] for j in joints], m.jnt_range[joints], m.site("gripperframe").id))
+    m, d, qadr, limits, site = _FK[0]
+    d.qpos[qadr] = np.clip(np.asarray(q, float)[:6], limits[:, 0], limits[:, 1])
+    mujoco.mj_kinematics(m, d)
+    return d.site_xpos[site] * 1000, d.site_xmat[site].reshape(3, 3).copy()
+
+
+def gripping(q) -> bool:
+    """The real gripper is closed on something (joint angles ``q`` in rad)."""
+    return q is not None and GRIPPER_EMPTY_DEG <= np.degrees(q[5]) <= GRIPPER_CLOSED_DEG
+
+
+def hold_in_gripper(tracks, camera_from_base, q, hold_mm) -> None:
+    """Move, in place, a cube the real gripper holds from where the camera sees it to the model's jaw centre."""
+    if not hold_mm or not gripping(q):
+        return
+    centre, rot = grip_frame(q)
+    seen_at = centre + rot @ np.asarray(hold_mm, float)
+    camera_from_base = np.asarray(camera_from_base, float)
+    base_from_camera = np.linalg.inv(camera_from_base)
+    for t in tracks:
+        pose = base_from_camera @ np.asarray(t["camera_pose"], float)
+        off = pose[:3, 3] - seen_at
+        ray = pose[:3, 3] - base_from_camera[:3, 3]
+        ray /= np.linalg.norm(ray)
+        along = off @ ray  # single-image depth is the loose part of a cube's position
+        if np.linalg.norm(off - along * ray) > GRIP_SNAP_MM[0] or abs(along) > GRIP_SNAP_MM[1]:
+            continue
+        pose[:3, 3] += centre - seen_at
+        moved = camera_from_base @ pose
+        t.update(camera_pose=moved.tolist(), camera_xyz=moved[:3, 3].tolist(), held_in_gripper=True)
+
+
+class CarriedCube:
+    """A cube last seen in the closed gripper rides along with the jaws while the camera no longer sees it
+    (carried out of view, hidden by the jaws), until the gripper opens or the cube is seen elsewhere."""
+
+    def __init__(self):
+        self.held = None  # (color, track id, cube pose in the grip frame, frames it was seen held)
+        self.peak = None      # widest jaw angle since the jaws were last opened (None: not opened since shut)
+        self.grasp = False    # the jaws closed on something since
+        self.grip_deg = None  # the jaw angle on the cube while grasping
+
+    def grasping(self, q) -> bool:
+        """The jaws opened and then closed on something. The angle alone cannot tell: a parked gripper reads
+        9-15 deg and a held cube 8-10 deg, so a gripper that has stayed shut since the start holds nothing.
+        Opening a few degrees from the cube lets it go; closing a few degrees again takes it."""
+        deg = None if q is None else float(np.degrees(q[5]))
+        if deg is None or deg < GRIPPER_EMPTY_DEG:
+            self.peak, self.grasp = None, False  # unknown, or the jaws met: empty
+        elif self.grasp:
+            if deg > self.grip_deg + GRIPPER_RELEASE_DEG:
+                self.peak, self.grasp = deg, False  # opening from the cube: let go
+            else:
+                self.grip_deg = min(self.grip_deg, deg)
+        else:
+            if deg > GRIPPER_OPEN_DEG or self.peak is not None:
+                self.peak = max(deg, self.peak or deg)
+            if self.peak is not None and deg <= min(GRIPPER_OPEN_DEG, self.peak - GRIPPER_RELEASE_DEG):
+                self.grasp, self.grip_deg = True, deg
+        return self.grasp
+
+    def update(self, tracks, camera_from_base, q, k, dist) -> None:
+        """After :func:`hold_in_gripper`: remember the held cube, or add it to ``tracks`` (in place) when lost."""
+        if not self.grasping(q):
+            self.held = None
+            return
+        centre, rot = grip_frame(q)
+        base_from_grip = np.eye(4)
+        base_from_grip[:3, :3], base_from_grip[:3, 3] = rot, centre
+        camera_from_base = np.asarray(camera_from_base, float)
+        held = [t for t in tracks if t.get("held_in_gripper")]
+        if held:
+            t = held[0]
+            grip_from_cube = np.linalg.inv(camera_from_base @ base_from_grip) @ np.asarray(t["camera_pose"], float)
+            sightings = self.held[3] if self.held is not None and self.held[0] == t["color"] else 0
+            self.held = (t["color"], t["track_id"], grip_from_cube, sightings + (t["source"] == "observed"))
+            return
+        if self.held is None or self.held[3] < CARRY_MIN_SIGHTINGS:
+            return
+        color, ident, grip_from_cube, _ = self.held
+        pose = camera_from_base @ base_from_grip @ grip_from_cube
+        pixels = cv2.projectPoints(CENTRED, cv2.Rodrigues(pose[:3, :3])[0], pose[:3, 3], k, dist)[0].reshape(8, 2)
+        carried = {"camera_xyz": pose[:3, 3].tolist(), "camera_pose": pose.tolist(), "pixels": pixels.tolist(),
+                   "held_in_gripper": True}
+        seen = [t for t in tracks if t["color"] == color and t["source"] == "observed"]
+        if seen:
+            # The bearing is reliable, the range is not: only a sighting well off the jaws' line of sight means
+            # the cube was let go. A sighting near them (half the cube at the frame's edge, a loose range) is
+            # the carried cube, drawn in the jaws.
+            for t in seen:
+                p = np.asarray(t["camera_pose"], float)[:3, 3]
+                if np.linalg.norm(np.cross(p / np.linalg.norm(p), p - pose[:3, 3])) > CARRY_LOST_MM:
+                    self.held = None
+                    return
+            for t in seen:
+                t.update(carried)
+            return
+        tracks[:] = [t for t in tracks if t["color"] != color]  # its fading last sighting
+        tracks.append(dict(carried, track_id=ident, color=color, source="gripper", measurement_index=None,
+                           missing_ms=0, depth_age_ms=0))
 
 
 def no_marker():
@@ -253,7 +391,6 @@ class Workcell:
         self.quarter = None
         self.axis_epoch = secrets.token_hex(6)
         self.snap = {"status": "等待手机开始传输"}
-        self.cube_memory = None  # remembered cubes in the base frame (base marker mode), see cube_memory.py
         # The ArUco marker on the robot base ("base" frame mode); None until its description is saved.
         self.marker = self._make_marker()
         self.marker_state = no_marker()
@@ -281,7 +418,8 @@ class Workcell:
         if listener is None:
             return {"mode": "unavailable", "note": self.joint_error}
         q, age, source = listener.joints()
-        return {"mode": "live" if q is not None else "static", "age_s": round(age, 2), "source": source}
+        return {"mode": "live" if q is not None else "static", "age_s": round(age, 2), "source": source,
+                "q_deg": None if q is None else [round(float(v), 1) for v in np.degrees(q)]}
 
     def _make_marker(self):
         try:
@@ -310,6 +448,9 @@ class Workcell:
         if self.session != session:
             self.session = session
             self.reset_reference()
+            if self.marker is not None:  # a new camera connection: the phone was placed again, lock afresh
+                self.marker.reset()
+                self.marker_state = no_marker()
             self.snap = {"status": "相机已连接，等待新会话画面", "rows": [], "history": []}
 
     def save(self, key, value):
@@ -409,7 +550,7 @@ class Workcell:
             if stamp is not None:
                 snap["age_ms"] = round((now - stamp) * 1000)
                 stale_hold = any(
-                    p["source"] in ("predicted", "held", "depth_hold")
+                    p["source"] != "observed"
                     and (
                         p["missing_ms"] + snap["age_ms"] > HOLD_S * 1000
                         or p["depth_age_ms"] + snap["age_ms"] > DEPTH_HOLD_S * 1000
@@ -542,6 +683,7 @@ def run_worker(cell, predict, stop):
     observer = CubeObserver(completion)
     fast_observer = cell.fast_observer or FastObserver(completion)
     estimate_tracker = Tracker()
+    carried = CarriedCube()
     times = deque(maxlen=60)
     processing = deque(maxlen=60)
     result_ages = deque(maxlen=60)
@@ -671,17 +813,17 @@ def run_worker(cell, predict, stop):
                     if calibrated and intr.get("capture_profile") is None:
                         calibration_note = "使用实测内参 · 需核对镜头与采集设置"
                     active = fast_observer if pipeline == "fast" else observer
+                    look_closer = LOOK_CLOSER and getattr(active, "verify_pose", False)
+                    # The undecimated frame: for the base marker and for the second look at each cube.
+                    source_image = image
+                    if reduced and (marker is not None or look_closer):
+                        source_image = cv2.imdecode(np.frombuffer(frame.jpeg, np.uint8),
+                                                    cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
                     # The base marker is located first: its table plane constrains the resting cubes below.
                     if marker is not None:
                         if intr is None:
                             raise ValueError("底座码定位需要实测相机内参，请先完成棋盘标定。")
-                        base_info = marker.locate(
-                            image if not reduced
-                            else cv2.imdecode(np.frombuffer(frame.jpeg, np.uint8),
-                                              cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION),
-                            k_source,
-                            dist,
-                        )
+                        base_info = marker.locate(source_image, k_source, dist)
                     if hasattr(active, "table_plane"):
                         located = base_info is not None and base_info.get("camera_from_base") is not None
                         active.table_plane = (
@@ -695,23 +837,14 @@ def run_worker(cell, predict, stop):
                         dist,
                         frame.stamp,
                         reference=mode == "workcell",
-                        **({"source_jpeg": frame.jpeg} if pipeline == "precision" else {}),
+                        **({"source_jpeg": frame.jpeg} if pipeline == "precision"
+                           else {"source_image": source_image} if look_closer else {}),
                     )
                     # The API rescales boxes and adds track data. Keep these
                     # changes out of the observer's inference-space history.
                     estimates = [dict(item) for item in active.estimates]
                     if rigid_mode:
                         pose_tracks = [dict(item) for item in active.pose_tracks]
-                        if CUBE_MEMORY and mode == "base" and base_info is not None                                 and base_info.get("camera_from_base") is not None                                 and (base_info.get("locked") or base_info.get("lock_progress") is None):
-                            # base-frame memory only from a settled base pose: a provisional one would
-                            # store the cubes in the wrong place
-                            if cell.cube_memory is None:
-                                cell.cube_memory = CubeMemory(_arm_model())
-                            pose_tracks = cell.cube_memory.update(
-                                pose_tracks, estimates, image, k, dist, base_info["camera_from_base"], arm_q,
-                                frame.stamp)
-                        elif cell.cube_memory is not None and mode != "base":
-                            cell.cube_memory.reset()
                     partial = [dict(item) for item in partial]
                     red_count = sum(n == "red" for n, _, _, _ in visible)
                     detections = visible
@@ -747,8 +880,13 @@ def run_worker(cell, predict, stop):
                         if not base_info["seen"] else "底座码已定位"
                     if base_info.get("locked"):
                         code = "底座码已锁定（只定位一次，遮挡不影响）"
-                    elif base_info["seen"] and base_info.get("lock_progress") is not None:
-                        code += f" · 锁定中 {round(100 * base_info['lock_progress'])}%（请保持手机不动）"
+                    elif base_info.get("lock_progress") is not None:
+                        share = round(100 * base_info["lock_progress"])
+                        # Not locked yet: the base pose is a rough guess, and no cube goes into the 3-D scenes.
+                        code = (f"底座码锁定中 {share}%（请保持手机不动）" if base_info["seen"] else
+                                f"底座码还没锁定（{share}%），方块暂不进入三维场景：把机械臂移开，让底座上的码露出来")
+                    if base_info.get("hint"):
+                        code += f" · {base_info['hint']}"
                     message = f"{code} · {message or '跟踪中'}"
                 ms = 1000 * (time.perf_counter() - t)
                 times.append(ms)
@@ -792,7 +930,6 @@ def run_worker(cell, predict, stop):
                     "stage": stage,
                     "base_marker": base_info,
                     "arm": arm,
-                    "memory": cell.cube_memory.debug if cell.cube_memory is not None else None,
                 }
                 annotate(image, visible, partial, reference=mode == "workcell")
                 display_poses = pose_tracks if rigid_mode else estimates
@@ -806,7 +943,7 @@ def run_worker(cell, predict, stop):
                     source = estimate.get("source", "observed")
                     color = (235, 140, 220) if source == "observed" else (50, 186, 255)
                     for a, b in EDGES:
-                        if source not in ("observed", "depth_hold", "refound"):  # held, predicted, remembered
+                        if source in ("predicted", "held"):
                             midpoint = (p[a] + p[b]) // 2
                             cv2.line(image, tuple(p[a]), tuple(midpoint), color, 1, cv2.LINE_AA)
                         else:
@@ -877,9 +1014,18 @@ def run_worker(cell, predict, stop):
                     else [{"color": r["color"], "xyz": r["camera_xyz"], "estimate": r} for r in estimates]
                 )
                 tracked, estimated_history = estimate_tracker.update(inferred, frame.stamp)
+                arm_skeleton = None
                 # With the base marker the scene is worth drawing as soon as the base is known, cubes or not.
                 if cam is not None and (fused or display_poses or mode == "base"):
+                    if mode == "base" and base_locked and arm_q is not None:
+                        if carried.grasping(arm_q):  # opened, then closed on something
+                            hold_in_gripper(display_poses, base_info["camera_from_base"], arm_q,
+                                            cell.config.get("grip_hold_mm"))
+                        if rigid_mode:
+                            carried.update(display_poses, base_info["camera_from_base"], arm_q, k, dist)
                     inferred_poses = [(r["color"], cam @ np.array(r["camera_pose"])) for r in display_poses]
+                    if mode == "base" and base_info is not None and base_info.get("lock_progress") is not None:
+                        fused, inferred_poses = [], []   # the base is not locked yet: cube places would mislead
                     try:
                         if scene is None or scene.registered != registered or scene.frame_mode != mode:
                             if scene:
@@ -889,6 +1035,8 @@ def run_worker(cell, predict, stop):
                         snap["sim"] = scene.draw(
                             cam, fused, view, inferred_poses, [r["source"] for r in pose_tracks], joints=arm_q
                         )
+                        if arm_q is not None:
+                            arm_skeleton = scene.arm_points()
                     except (OSError, ValueError, RuntimeError, mujoco.FatalError) as exc:
                         snap["status"] = f"定位已更新，三维渲染失败：{exc}"
                 preview_scale = min(1.0, 800 / max(image.shape[:2])) if pipeline == "fast" else 1.0
@@ -899,6 +1047,9 @@ def run_worker(cell, predict, stop):
                 if base_info is not None:
                     # Drawn after the preview is resized: the marker corners refer to the full-resolution frame.
                     draw_base_marker(image, base_info, marker, k_source, dist, image.shape[1] / source_w)
+                    if arm_skeleton is not None and base_locked and ARM_OVERLAY:
+                        draw_arm(image, marker.project(arm_skeleton, k_source, dist, image.shape[1] / source_w))
+                        snap["arm"] = dict(arm, grip_point_mm=np.round(arm_skeleton[-1], 1).tolist())
                 snap["image"] = jpeg_url(image)
                 result_at = time.perf_counter()
                 if rigid_mode:
@@ -1000,6 +1151,8 @@ def desktop_handler(cell, token, phone_pair):
                 return self.send({"error": "桌面配对码不正确"}, code=403)
             if self.path == "/sim-state":
                 state = cell.state(None)
+                if state.get("frame_mode") == "base" and (state.get("base_marker") or {}).get("lock_progress") is not None:
+                    state["registered"] = False      # the warehouse shows cubes only once the base is locked
                 return self.send(
                     {
                         k: state[k]
@@ -1160,7 +1313,8 @@ def main(argv=None):
         choices=("detect", "pose", "pose-raw", "vit", "rescue"),
         help="fast camera model override (default: verified YOLO11n-Pose + PnP)",
     )
-    parser.add_argument("--frame", choices=("camera", "workcell"), default="camera")
+    parser.add_argument("--frame", choices=("camera", "workcell", "base"), default="camera",
+                        help="base: start in the base-marker frame (needs base_marker in the config)")
     parser.add_argument("--pipeline", choices=("auto", "fast", "precision"), default="auto")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--ip", help="computer Wi-Fi IPv4 address")
@@ -1199,10 +1353,12 @@ def main(argv=None):
         cell = Workcell(source, args.config, connection, "启动中")
         cell.frame_mode = args.frame
         cell.pipeline = (
-            ("fast" if args.frame == "camera" else "precision") if args.pipeline == "auto" else args.pipeline
+            ("precision" if args.frame == "workcell" else "fast") if args.pipeline == "auto" else args.pipeline
         )
         if args.frame == "workcell" and cell.pipeline == "fast":
             parser.error("use --frame camera for the fast pipeline")
+        if args.frame == "base" and (cell.pipeline != "fast" or cell.marker is None):
+            parser.error("--frame base needs the fast pipeline and a base_marker in the workcell config")
         if args.trial_model and cell.pipeline != "fast":
             parser.error("--trial-model requires the fast camera mode")
         desktop = stack.enter_context(

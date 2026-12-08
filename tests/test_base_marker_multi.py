@@ -147,18 +147,56 @@ def test_lock_ignores_frames_where_the_arm_hides_some_markers(monkeypatch):
     assert r["locked"] and errors(r["camera_from_base"], moved)[0] < 3.0
     # bumped again, to a spot where the top card hides one wing marker for good: it still relocks there
     hidden = camera_from_base(24, -30, 540.0)
-    for _ in range(base_marker.RELOCK_FRAMES + base_marker.LOCK_FRAMES + 12):
+    for _ in range(base_marker.RELOCK_FRAMES + base_marker.LOCK_FALLBACK + 5):
         r = loc.locate(render(hidden, BASE_SET["markers"], rng), K, None)
     assert r["locked"] and r["seen_ids"] == [1, 2] and errors(r["camera_from_base"], hidden)[0] < 20.0
 
 
-def test_lock_is_built_from_the_fullest_set_seen():
+def test_pairs_seen_in_turn_lock_like_all_three_together(monkeypatch):
+    """The arm always hides one marker; swinging it shows {1, 2}, then {1, 3}. The phone and the base stand still,
+    so the markers need not be seen together: the lock uses all three and is as good as one with all in view."""
+    monkeypatch.setattr(base_marker, "LOCK", True)
+    rng = np.random.default_rng(5)
+    truth = camera_from_base()
+    left = [m for m in BASE_SET["markers"] if m["id"] in (1, 2)]
+    right = [m for m in BASE_SET["markers"] if m["id"] in (1, 3)]
     loc = Locator(validate(BASE_SET))
-    good, rough = np.eye(4), np.eye(4)
-    rough[:3, 3] = [20.0, 0, 0]
-    for _ in range(5):
-        loc._offer_locked(rough, 0.2, {1})                             # first frames: only one marker
-    for _ in range(base_marker.LOCK_FRAMES):
-        loc._offer_locked(good, 0.2, {1, 2, 3})                        # then all three
-        loc._offer_locked(rough, 0.2, {1})                             # interleaved partial views are skipped
-    assert loc.locked and np.allclose(loc.pose, good)
+    r = None
+    for n in range(4 * base_marker.MARKER_FRAMES):
+        r = loc.locate(render(truth, left if (n // 5) % 2 == 0 else right, rng), K, None)
+        if r["locked"]:
+            break
+    assert r["locked"] and n < base_marker.LOCK_FALLBACK            # did not wait for the fallback
+    assert r["lock_error_px"] < 1.0 and all(m["used"] for m in r["markers"])
+    eye, tilt, rot = errors(r["camera_from_base"], truth)
+    assert eye < 2.0 and tilt < 0.3 and rot < 0.3
+
+
+def test_a_marker_never_seen_does_not_hold_the_lock_back_and_is_added_later(monkeypatch):
+    monkeypatch.setattr(base_marker, "LOCK", True)
+    rng = np.random.default_rng(6)
+    truth = camera_from_base()
+    pair = [m for m in BASE_SET["markers"] if m["id"] in (1, 2)]
+    loc = Locator(validate(BASE_SET))
+    r = loc.locate(render(truth, pair, rng), K, None)
+    assert not r["locked"] and "ID 3（右翼）" in r["hint"] and "往左翼那边摆" in r["hint"]
+    for _ in range(base_marker.LOCK_FALLBACK):
+        r = loc.locate(render(truth, pair, rng), K, None)
+    assert r["locked"] and [m["used"] for m in r["markers"]] == [True, True, False]
+    assert r["hint"].startswith("已锁定，还可补上 ID 3")
+    for _ in range(base_marker.MARKER_FRAMES):                      # the arm swings away: ID 3 comes into view
+        r = loc.locate(render(truth, BASE_SET["markers"], rng), K, None)
+    assert r["locked"] and all(m["used"] for m in r["markers"]) and r["hint"] is None
+    assert errors(r["camera_from_base"], truth)[0] < 2.0
+
+
+def test_reset_forgets_the_lock_for_a_new_camera_connection(monkeypatch):
+    monkeypatch.setattr(base_marker, "LOCK", True)
+    loc = Locator(validate(BASE_SET))
+    image = render(camera_from_base(), BASE_SET["markers"])
+    for _ in range(base_marker.MARKER_FRAMES):
+        r = loc.locate(image, K, None)
+    assert r["locked"]
+    loc.reset()
+    r = loc.locate(np.zeros((720, 1280, 3), np.uint8), K, None)
+    assert not r["locked"] and r["camera_from_base"] is None and not r["held"]

@@ -17,6 +17,14 @@ from . import table_plane
 COLORS = ("red", "green", "blue", "yellow")
 INPUT = 384
 POSE_WEIGHTS = Path(__file__).resolve().parents[1] / "assets/cube-yolo11n-pose.onnx"
+# Second look (TrialObserver.look_closer): a cube is ~15 px in the full-frame network input, too small for a
+# steady confidence or keypoints; a crop of the full-resolution frame around it gives it ~80 px.
+CANDIDATE_CONF = 0.10  # full-frame confidence that earns a second look (a final 0.25 still applies after it)
+CROP_BOXES = 5.0       # crop side in cube boxes
+CROP_MIN, CROP_MAX = 160, 480  # crop side limits, full-resolution pixels
+CROP_CENTRE = 0.3      # the cube found in a crop must lie this close to its centre (share of the side)
+MAX_LOOKS = 4          # second looks per frame at full-frame candidates (tracked cubes come on top)
+CONFIDENT = 0.55       # a full-frame detection this confident keeps its own corners (no second look needed)
 MODEL_NAMES = {"detect": "YOLO11n 检测", "pose": "YOLO11n 八角点", "vit": "YOLO11n + ViT 八角点"}
 
 
@@ -29,6 +37,12 @@ def box_distance(a, b):
     if not 0.35 < w * h / (bw * bh) < 2.9:
         return float("inf")
     return np.hypot(x + w / 2 - bx - bw / 2, y + h / 2 - by - bh / 2) / max(bw, bh)
+
+
+def _near(a, b, share=0.8):
+    """Two xywh boxes centred within ``share`` of the larger box side of each other."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return np.linalg.norm(a[:2] + a[2:] / 2 - b[:2] - b[2:] / 2) < share * max(a[2], a[3], b[2], b[3])
 
 
 def _face_regions(value, mask, values):
@@ -466,53 +480,129 @@ class TrialObserver:
                 accepted.append(p)
         return accepted
 
-    def observe(self, image, predict, k, dist, at, *, reference=False, refine_edges=True):
+    def detect(self, image, threshold):
+        """YOLO on the whole of ``image`` (letterboxed to INPUT): NMS-filtered (class, confidence, xywh, row) in
+        ``image`` pixels, ``row`` holding the raw keypoints, plus the letterbox (left, top, scale) to undo them."""
+        h, w = image.shape[:2]
+        scale = INPUT / max(w, h)
+        nw, nh = round(w * scale), round(h * scale)
+        left, top = (INPUT - nw) // 2, (INPUT - nh) // 2
+        canvas = np.full((INPUT, INPUT, 3), 114, np.uint8)
+        shrink = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+        canvas[top : top + nh, left : left + nw] = cv2.resize(image, (nw, nh), interpolation=shrink)
+        output = self.forward(cv2.dnn.blobFromImage(canvas, 1 / 255, swapRB=True))[0].T
+        ids = output[:, 4:8].argmax(axis=1)
+        conf = output[np.arange(len(ids)), 4 + ids]
+        keep = conf >= threshold
+        rows, ids, conf = output[keep], ids[keep], conf[keep]
+        if not len(rows):
+            return [], (left, top, scale)
+        xywh = rows[:, :4].copy()
+        xywh[:, :2] -= xywh[:, 2:] / 2 + [left, top]
+        xywh /= scale
+        indices = cv2.dnn.NMSBoxesBatched(xywh.tolist(), conf.tolist(), ids.tolist(), threshold, 0.5)
+        found = [(int(ids[i]), float(conf[i]), xywh[i], rows[i]) for i in np.asarray(indices).ravel()]
+        return found, (left, top, scale)
+
+    def look_closer(self, source, ratio, box):
+        """Second look at one cube: a crop of the full-resolution ``source`` frame around ``box`` (pixels of the
+        processed frame, ``ratio`` = source / processed), so the cube fills a good part of the network input
+        instead of 15 px of it. Returns (class, confidence, xywh, corners) in processed-frame pixels, or None."""
+        sh, sw = source.shape[:2]
+        x, y, bw, bh = np.asarray(box, float) * ratio
+        side = int(np.clip(CROP_BOXES * max(bw, bh), CROP_MIN, min(CROP_MAX, sw, sh)))
+        x0 = int(np.clip(x + bw / 2 - side / 2, 0, sw - side))
+        y0 = int(np.clip(y + bh / 2 - side / 2, 0, sh - side))
+        found, (left, top, scale) = self.detect(source[y0 : y0 + side, x0 : x0 + side], 0.10)
+        best = None
+        for cls, conf, xywh, row in found:
+            centre = xywh[:2] + xywh[2:] / 2
+            if np.linalg.norm(centre - side / 2) > CROP_CENTRE * side or (best and conf <= best[1]):
+                continue
+            corners = (row[8:].reshape(8, 2) - [left, top]) / scale + [x0, y0]
+            box_px = np.r_[xywh[:2] + [x0, y0], xywh[2:]]
+            best = (cls, conf, box_px, corners)
+        if best is None:
+            return None
+        cls, conf, box_px, corners = best
+        # source pixel -> processed pixel (pixel centres)
+        return cls, conf, np.r_[(box_px[:2] + 0.5) / ratio - 0.5, box_px[2:] / ratio], (corners + 0.5) / ratio - 0.5
+
+    def closer_candidates(self, candidates, image, source):
+        """Replace under-rated full-frame candidates (below CONFIDENT) by a second look at the full-resolution
+        frame, and look again for the cubes tracked in the previous frame that no candidate covers. A confident
+        full-frame detection is kept as it is: its corners are already steady, and swapping its source from
+        frame to frame would only add noise."""
+        ratio = source.shape[1] / image.shape[1]
+        regions = sorted((dict(c) for c in candidates), key=lambda c: -c["conf"])
+        for p in self.pose_tracks:
+            px = np.asarray(p["pixels"])
+            box = np.r_[px.min(axis=0), np.ptp(px, axis=0)]
+            if not any(_near(box, r["xywh"]) for r in regions):
+                regions.append({"cls": COLORS.index(p["color"]), "conf": 0.0, "xywh": box, "corners": None,
+                                "tracked": True})
+        looked = []
+        weak = 0
+        for r in regions:
+            if r["conf"] < CONFIDENT and (weak < MAX_LOOKS or r.get("tracked")):
+                weak += not r.get("tracked")
+                look = self.look_closer(source, ratio, r["xywh"])
+                if look is not None and look[1] >= max(r["conf"], 0.25):
+                    cls, conf, xywh, corners = look
+                    r = {"cls": cls, "conf": conf, "xywh": xywh, "corners": corners, "closer": True}
+            looked.append(r)
+        kept = []  # one cube reached from two regions: keep the most confident
+        for r in sorted(looked, key=lambda r: -r["conf"]):
+            if not any(r["cls"] == q["cls"] and _near(r["xywh"], q["xywh"], 0.6) for q in kept):
+                kept.append(r)
+        return kept
+
+    def observe(self, image, predict, k, dist, at, *, reference=False, refine_edges=True, source_image=None):
+        """``source_image``: the full-resolution frame ``image`` was decoded from at reduced size, for the
+        second look at each cube (``look_closer``); without it only the full-frame detection runs."""
         if reference:
             raise ValueError("全图 YOLO 模式使用相机坐标")
         h, w = image.shape[:2]
         if self.verify_pose and self.frame_size != (w, h):
             self.reset()
             self.frame_size = (w, h)
-        scale = INPUT / max(w, h)
-        nw, nh = round(w * scale), round(h * scale)
-        left, top = (INPUT - nw) // 2, (INPUT - nh) // 2
-        canvas = np.full((INPUT, INPUT, 3), 114, np.uint8)
-        canvas[top : top + nh, left : left + nw] = cv2.resize(image, (nw, nh))
-        blob = cv2.dnn.blobFromImage(canvas, 1 / 255, swapRB=True)
-        output = self.forward(blob)[0].T
-        ids = output[:, 4:8].argmax(axis=1)
-        conf = output[np.arange(len(ids)), 4 + ids]
-        rows = output[conf >= 0.25]
-        ids, conf = ids[conf >= 0.25], conf[conf >= 0.25]
+        closer = self.verify_pose and source_image is not None
+        found, (left, top, scale) = self.detect(image, CANDIDATE_CONF if closer else 0.25)
+        candidates = [
+            {"cls": cls, "conf": conf, "xywh": xywh, "corners": (row[8:].reshape(8, 2) - [left, top]) / scale}
+            if len(row) > 8 else {"cls": cls, "conf": conf, "xywh": xywh, "corners": None}
+            for cls, conf, xywh, row in found
+        ]
+        if closer:
+            candidates = self.closer_candidates(candidates, image, source_image)
+        candidates = [c for c in candidates if c["conf"] >= 0.25]
         self.boxes, self.estimates = [], []
         partial = []
-        if not len(rows):
+        if not candidates:
             if self.verify_pose:
                 self.verify([], at)
                 self.pose_tracks = self.pose_tracker.update([], at, k, dist)
             return [], partial, "全图检测"
-        xywh = rows[:, :4].copy()
-        xywh[:, :2] -= xywh[:, 2:] / 2 + [left, top]
-        xywh /= np.array([nw / w, nh / h, nw / w, nh / h])
-        indices = cv2.dnn.NMSBoxesBatched(xywh.tolist(), conf.tolist(), ids.tolist(), 0.25, 0.5)
         hsv = None
-        for i in np.asarray(indices).ravel():
-            x, y, bw, bh = xywh[i]
+        for c in candidates:
+            x, y, bw, bh = c["xywh"]
             lo = np.clip([x, y], [0, 0], [w - 1, h - 1])
             hi = np.clip([x + bw, y + bh], [0, 0], [w, h])
             if min(hi - lo) < 3:
                 continue
             label = {
-                "color": COLORS[ids[i]],
+                "color": COLORS[c["cls"]],
                 "box": np.rint(np.r_[lo, hi - lo]).astype(int).tolist(),
-                "confidence": float(conf[i]),
+                "confidence": float(c["conf"]),
             }
+            if c.get("closer"):
+                label["closer"] = True
             if not self.verify_pose:
                 self.boxes.append(label)
-            if rows.shape[1] == 8:
+            if c["corners"] is None:
                 partial.append(label)
                 continue
-            corners = (rows[i, 8:].reshape(8, 2) - [left, top]) / [nw / w, nh / h]
+            corners = c["corners"]
             pose = self.fit(corners, k, dist, max(bw, bh))
             if pose is None:
                 if not self.verify_pose:
@@ -544,9 +634,9 @@ class TrialObserver:
             self.pose_tracks = self.pose_tracker.update(self.estimates, at, k, dist, image)
             self.boxes = self.estimates.copy()
             if any(e.get("table_fit") for e in self.estimates):
-                return [], partial, "YOLO 检测 · 桌面平面约束（轮廓拟合）· 时序核验"
-            return [], partial, "YOLO 八角点 · PnP · 颜色与时序核验"
-        return [], partial, "全图角点 + PnP" if rows.shape[1] > 8 else "全图检测框"
+                return [], partial, "YOLO 检测 · 桌面平面约束（轮廓拟合）· 时序核验" + (" · 原图近看" if closer else "")
+            return [], partial, "YOLO 八角点 · PnP · 颜色与时序核验" + (" · 原图近看" if closer else "")
+        return [], partial, "全图角点 + PnP" if any(c["corners"] is not None for c in candidates) else "全图检测框"
 
     @staticmethod
     def fit(corners, k, dist, side):

@@ -86,21 +86,20 @@ def test_continuous_mode_when_disabled(monkeypatch):
     assert not r["locked"] and r["lock_progress"] is None and r["camera_from_base"] is not None
 
 
-def test_locks_even_when_single_sightings_scatter_by_a_centimetre():
-    """An oblique or small marker: each sighting off by ~1 cm; the lock still forms and lands within ~3 mm."""
+def test_locks_even_when_single_sightings_scatter_by_a_pixel(monkeypatch):
+    """Each sighting's corners scatter by about a pixel: the lock still forms, lands within ~2 mm, and the same
+    scatter afterwards does not look like a moved camera."""
     rng = np.random.default_rng(7)
     truth = camera_from_base(40)
     loc = Locator(dict(DEFAULTS))
+    clean = loc._search(cv2.cvtColor(render(truth), cv2.COLOR_BGR2GRAY))
+    monkeypatch.setattr(loc, "_search", lambda gray: {i: q + rng.normal(0, 1.0, q.shape) for i, q in clean.items()})
+    blank = np.zeros((720, 1280), np.uint8)
     for _ in range(3 * LOCK_FRAMES):
-        noisy = truth.copy()
-        noisy[:3, 3] += rng.normal(0, 6.0, 3)
-        noisy[:3, :3] = cv2.Rodrigues(np.radians(0.8) * rng.normal(size=3))[0] @ noisy[:3, :3]
-        loc._offer_locked(noisy @ np.eye(4), 0.2)
-        if loc.locked:
+        r = loc.locate(blank, K, None)
+        if r["locked"]:
             break
-    assert loc.locked and gap(loc.pose, truth) < 3.0
-    for _ in range(RELOCK_FRAMES + 2):                      # the same scatter must not look like a moved camera
-        noisy = truth.copy()
-        noisy[:3, 3] += rng.normal(0, 6.0, 3)
-        loc._offer_locked(noisy, 0.2)
-    assert loc.locked
+    assert r["locked"] and gap(r["camera_from_base"], truth) < 2.0
+    for _ in range(RELOCK_FRAMES + 2):
+        r = loc.locate(blank, K, None)
+    assert r["locked"]

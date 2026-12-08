@@ -1422,10 +1422,17 @@
         const m = s.base_marker || {};
         if (!m.configured) return '尚未填写底座码的边长、位置和朝向';
         if (s.fresh === false) return '底座码参数已保存';
-        if (m.locked) return '底座码已锁定（只定位一次，遮挡不影响）· 移动手机后会自动重新锁定 · 点「保存」可手动重新定位';
+        const chips = (m.markers || []).length > 1 ? ' · ' + m.markers.map((x) =>
+          'ID ' + x.id + (x.ready ? ' ✓' : x.seen ? ' ' + x.frames + '/10' : ' 未见')).join('  ') : '';
+        const hint = m.hint ? ' · ' + m.hint : '';
+        if (m.locked)
+          return '底座码已锁定（只定位一次，遮挡不影响）' + (m.lock_error_px != null ? ' · 误差 ' + m.lock_error_px + ' px' : '')
+            + chips + hint + ' · 每次重连相机会重新锁定';
         if (m.seen && m.lock_progress != null)
-          return '底座码已定位 · 锁定中 ' + Math.round(100 * m.lock_progress) + '% · 请保持手机和码都不动';
+          return '底座码锁定中 ' + Math.round(100 * m.lock_progress) + '% · 请保持手机不动' + chips + hint;
         if (m.seen) return '底座码已定位 · 重投影误差 ' + Number(m.error_px).toFixed(2) + ' px';
+        if (m.lock_progress != null)
+          return '底座码还没锁定（' + Math.round(100 * m.lock_progress) + '%），方块暂不进入三维场景：把机械臂移开，让底座上的码露出来' + chips + hint;
         return m.held ? '底座码被遮挡，沿用上次位置'
           : '等待看到底座上的码 · 确认码在画面里、平放朝上，种类、ID、边长与实物一致';
       }
@@ -1877,7 +1884,7 @@
             sourceLabel:'本帧 · '+poseSource(c)
           })) : rigid ? poseTracks.map(p => {
             const label={observed:'卡尔曼融合 · '+poseSource(completions[p.measurement_index]),depth_hold:'深度保持 '+p.depth_age_ms+' ms',
-              predicted:'遮挡预测 '+p.missing_ms+' ms',held:'遮挡保持 '+p.missing_ms+' ms',arm_occluded:'机械臂遮挡 · 记忆位置',occluded:'被遮挡 · 记忆位置',remembered:'记忆位置',refound:'颜色复核 · 桌面拟合',vanishing:'原位露出桌面 · 确认移走中',grasped:'夹爪夹持 · 随关节运动'}[p.source];
+              predicted:'遮挡预测 '+p.missing_ms+' ms',held:'遮挡保持 '+p.missing_ms+' ms'}[p.source];
             return {color:p.color,track_id:p.track_id,xyz:p.camera_xyz,lead_xyz:p.lead_camera_xyz,
               sourceLabel:selection==='lead_xyz'?(vec(p.lead_camera_xyz)?'外推 +'+p.lead_ms+' ms':label+' · 无外推'):label};
           }) : fast ? completions.map(c => ({

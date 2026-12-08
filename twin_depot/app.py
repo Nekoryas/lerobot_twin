@@ -98,8 +98,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--record", type=Path, help="record the twin's joint stream to this JSONL file")
     p.add_argument(
         "--offsets",
-        default=None,
-        help='per-joint calibration trim in degrees, e.g. "shoulder_lift=3,elbow_flex=-2"',
+        default=cfg["joint_offsets"] or None,
+        help='per-joint calibration trim in degrees, e.g. "shoulder_lift=3,elbow_flex=-2" '
+        "(default: joint_offsets in config.ini)",
     )
     p.add_argument("--difficulty", choices=list(layout.DIFFICULTY), default="normal")
     p.add_argument("--shift", type=float, default=150.0, help="shift length in seconds")

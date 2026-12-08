@@ -63,7 +63,6 @@ def main():
                 "tracks": [{"color": p["color"], "xyz": p["camera_xyz"], "source": p["source"]}
                            for p in s.get("pose_tracks") or []],
                 "rows": s.get("rows"),
-                "memory": s.get("memory"),
             }, ensure_ascii=False) + "\n")
     print("done", a.out, flush=True)
 

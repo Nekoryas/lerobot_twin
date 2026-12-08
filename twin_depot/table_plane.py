@@ -6,7 +6,8 @@ those guesses flip between interpretations, so the depth jumps by several centim
 With the plane known (from the base ArUco marker), the depth no longer has to be inferred:
 
 1. segment the cube's colour around the detector's box;
-2. search the yaw (0-90 deg, a cube's symmetry) whose projected silhouette best overlaps the segment;
+2. keep the yaw of the PnP corners (steady to under a degree), unless a search over the yaw (0-90 deg, a cube's
+   symmetry) finds a silhouette that overlaps the segment clearly better - then the corners were wrong;
 3. place the centre where the camera ray through the segment's centroid meets the plane of resting centres,
    then shift it until the *model* silhouette's centroid matches the measured one (removes the bias of seeing
    the side faces from an oblique camera).
@@ -25,6 +26,7 @@ LIFTED_MM = 60.0       # PnP centre this far *above* the resting height: clearly
 MIN_IOU = 0.6          # silhouette agreement required to trust the plane fit
 AREA_RATIO = (0.6, 1.35)  # segment area / resting-model area; a lifted cube looks bigger than the model
 MIN_AREA_PX = 40
+YAW_IOU_GAIN = 0.04  # silhouette overlap the searched yaw must add over the corners' yaw to replace it
 HUES = {"green": (36, 88), "blue": (94, 136), "yellow": (16, 35)}
 
 
@@ -171,6 +173,11 @@ def fit_resting(estimate: dict, hsv: np.ndarray, k, dist, plane) -> dict | None:
             centre = moved
         yaw = best_yaw(centre, yaw + np.radians(np.arange(-span, span + 1e-6, step)))
     iou, rot, model = score(yaw, centre)
+    # The corners' yaw (0 here) is far steadier than the silhouette's at 20-30 px: keep it unless the
+    # silhouette fits clearly better, which means the corners were wrong.
+    corner_fit = score(0.0, centre)
+    if iou - corner_fit[0] < YAW_IOU_GAIN:
+        iou, rot, model = corner_fit
     ratio = np.count_nonzero(mask) / max(1, np.count_nonzero(model))
     if ratio > AREA_RATIO[1] and iou < 0.8:
         return LIFTED                                  # much bigger than a resting cube there: off the table

@@ -34,6 +34,8 @@ DEFAULTS = {
     "arm": "so101",
     "player": "",
     "conda_env": "twin-depot",  # used by `twin setup` when conda is available
+    # per-joint angle trim of the twin (deg), fitted against the phone camera, e.g. "elbow_flex=-3.5"
+    "joint_offsets": "",
 }
 
 
